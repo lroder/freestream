@@ -157,11 +157,13 @@ class EventStreamTransport(ABC):
     @abstractmethod
     def register(self, channel: Channel, *, group: str, handler: Handler,
                  on_exhausted: Exhausted | None = None, max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-                 delayed_retry: bool = False) -> None:
+                 delayed_retry: bool = False, batch_size: int = 1) -> None:
         """Declare that `handler` reads `channel` as a member of `group`. Runs once `run` is awaited.
 
         `max_attempts` is how many times a record may be started before it is dead-lettered. With
         `delayed_retry`, the handler may raise `RetryLater`, and the transport must keep `DELAYED_RETRY`.
+        `batch_size` is how many records the transport may take and complete together. The handler still
+        sees one record at a time. A transport that cannot batch takes one record at a time.
         """
 
     @abstractmethod

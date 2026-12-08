@@ -9,8 +9,10 @@ of what we spent 2026-09-22 failing to have:
                                  policy for anyone to maintain
 
     <topic>/groups/<group>/NNNN.owner    the file whose flock IS ownership of partition NNNN
-    <topic>/groups/<group>/NNNN.offset   the next offset this group should read from that partition
-    <topic>/groups/<group>/NNNN.acked    offsets past that one the group has already committed (see below)
+
+We keep in memory how far a group has read in each partition, the offsets it has committed past that, and
+how many times each record in hand has been started (`GroupPositions`). The strand that owns the partition
+appends every change to its state log (`state_log.py`), so the state survives a restart of the server.
 
 ★ OWNERSHIP IS AN FLOCK, WHICH IS BOTH HALVES. It is the exclusivity, decided by the kernel rather than
 by a protocol of ours; and it is the liveness, because the kernel releases it when the holder dies,
@@ -50,24 +52,25 @@ the next waiting record falls due, so the strand can wake a held NEXT then.
 done and offset 0 is not", and a DRAINING member makes exactly that true: it is handed the records of
 the keys it has open and skips the rest, so its position stops at the first record it skipped. With the
 position alone, the member that inherited the partition started there and was handed again every record
-the draining one had committed past it (the adversarial review, 2026-09-25). The `.acked` file holds
+the draining one had committed past it (the adversarial review, 2026-09-25). The acked set holds
 those offsets; nothing in it is delivered again, and the position absorbs them as it reaches them. Kafka
 share groups keep the same per-record state for the same reason.
 """
 from __future__ import annotations
 
 import fcntl
-import json
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import IO
+from typing import IO, TYPE_CHECKING
 
-from .durability import mark_written
 from .record import RETRY_NOT_BEFORE_HEADER, Record
 from .registry import PartitionNotHeldError, RequestRefusedError
 from .topic import Topic
+
+if TYPE_CHECKING:
+    from .state_log import StateLog
 
 #: The most a single poll reads, across every partition the consumer holds. A NEXT takes one record and
 #: reads one; the budget binds on a DRAINING member, which reads past the keys it may not take to find
@@ -75,8 +78,8 @@ from .topic import Topic
 POLL_BUDGET_BYTES = 4 * 1024 * 1024
 
 
-def committed_by_every_group(topic_path: Path, partition: int) -> int:
-    """The lowest offset any group on disk has committed for a partition — what retention may reach.
+def committed_by_every_group(topic_path: Path, partition: int, positions: GroupPositions) -> int:
+    """The lowest offset any group has committed for a partition — what retention may reach.
 
     A group that has a directory but never committed this partition answers 0, which holds the whole
     partition. That is deliberate: a group is a promise that somebody reads this channel, and a
@@ -88,10 +91,45 @@ def committed_by_every_group(topic_path: Path, partition: int) -> int:
         return 0
     lowest: int | None = None
     for group in groups.iterdir():
-        marker = group / f"{partition:04d}.offset"
-        committed = int(marker.read_text()) if marker.exists() else 0
+        committed = _position(group, partition, positions)
         lowest = committed if lowest is None else min(lowest, committed)
     return lowest or 0
+
+
+@dataclass(slots=True)
+class PartitionState:
+    """A group's place in one partition: the position, the offsets committed past it, and the starts.
+
+    `starts` maps each record in hand, by offset as text, to the tokens of the starts counted for it.
+    """
+
+    position: int = 0
+    acked: set[int] = field(default_factory=set)
+    starts: dict[str, list[str]] = field(default_factory=dict)
+
+
+def state_after(state: PartitionState, plan: CommitPlan) -> PartitionState | None:
+    """A group partition's state once a planned commit is applied; None when the plan changes nothing.
+
+    When the server replays a plan behind where the group already is, the group's state stays as it was,
+    because the plan is a commit the group has already made. The live commit and the replay of a state log
+    both work their state out here, so a replay always leaves a group in a state the live server reached.
+
+    ★ WE ONLY EVER ADD ACKNOWLEDGMENTS. A plan that the server replays after later commits holds an older
+    set. If the server wrote that set as it stands, it would hand those later records out again, so it
+    merges the set with what is already acknowledged, and the merge removes none.
+    """
+    if plan.position < state.position:
+        return None
+    acked = {offset for offset in state.acked | plan.acked if offset >= plan.position}
+    position = plan.position
+    while position in acked:
+        acked.discard(position)
+        position += 1
+    # A committed record is finished with, and so is its count of starts.
+    starts = {offset: tokens for offset, tokens in state.starts.items()
+              if int(offset) >= position and int(offset) not in acked}
+    return PartitionState(position, acked, starts)
 
 
 class GroupPositions:
@@ -100,27 +138,45 @@ class GroupPositions:
     ★ IN MEMORY, BECAUSE A POLL ASKS ABOUT EVERY PARTITION. A consumer takes a partition only when it holds
     something unread, which means comparing each partition's end against the group's position in it — 64
     of them on `pages.to_read`, on every poll of every reader. From files, that is thousands of small reads
-    a second on an idle channel. The files are what survives the server restarting; this is what a poll
-    reads.
+    a second on an idle channel. The strand's state log survives a restart of the server. The server reads
+    that log only as it starts, because every other read comes from this table in memory.
 
     ★ ONE PER STRAND. A strand owns its partitions outright, so each strand keeps the positions of its own
     partitions in its own table, and no two threads ever touch one (`strand.py`). A tool or a test that
     runs everything on one thread uses `SHARED`.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, state_log: StateLog | None = None) -> None:
+        #: Where the strand appends every change, so that it survives a restart. A tool or a test sets this
+        #: to None and keeps its positions only as long as the table lives.
+        self.state_log = state_log
         #: (group home, partition) -> the next offset that group should read.
         self.positions: dict[tuple[Path, int], int] = {}
         #: (group home, partition) -> offsets past the position the group has committed; absent for every
         #: partition no DRAINING member has skipped records in.
         self.acked: dict[tuple[Path, int], set[int]] = {}
+        #: (group home, partition) -> the starts counted for each record not yet committed, by offset.
+        self.starts: dict[tuple[Path, int], dict[str, list[str]]] = {}
+
+    def seed(self, home: Path, partition: int, state: PartitionState) -> None:
+        """Take a group partition's state as the server found it in the state logs on starting."""
+        self.positions[(home, partition)] = state.position
+        self.acked[(home, partition)] = set(state.acked)
+        self.starts[(home, partition)] = dict(state.starts)
+
+    def state_of(self, home: Path, partition: int) -> PartitionState:
+        return PartitionState(_position(home, partition, self), set(_acked(home, partition, self)),
+                              dict(_read_starts(home, partition, self)))
+
+    def every_state(self) -> list[tuple[Path, int, PartitionState]]:
+        """Every group partition this table holds, for a snapshot of the state log."""
+        return [(home, partition, self.state_of(home, partition)) for home, partition in self.positions]
 
     def forget(self, home: Path) -> None:
         """Drop a deleted group's positions, so a group made again under the same name starts at zero."""
-        for key in [key for key in self.positions if key[0] == home]:
-            del self.positions[key]
-        for key in [key for key in self.acked if key[0] == home]:
-            del self.acked[key]
+        for table in (self.positions, self.acked, self.starts):
+            for key in [key for key in table if key[0] == home]:
+                del table[key]
 
 
 #: The table for code that runs on one thread: tools, tests, and the journal replay before strands start.
@@ -147,85 +203,49 @@ class CommitPlan:
 
 
 def _position(home: Path, partition: int, positions: GroupPositions) -> int:
-    if (home, partition) not in positions.positions:
-        marker = home / f"{partition:04d}.offset"
-        positions.positions[(home, partition)] = int(marker.read_text()) if marker.exists() else 0
-    return positions.positions[(home, partition)]
+    return positions.positions.setdefault((home, partition), 0)
+
+
+def oldest_waiting_ns(topic: Topic, home: Path, positions: GroupPositions) -> int | None:
+    """When the oldest record a group has not read, in one opening's partitions, was written.
+
+    None when nothing is waiting. A strand can answer it for a group without opening a membership, because
+    the answer needs no member. It reads the group's positions and each log's stamps, both kept in memory.
+    """
+    stamps = [topic.log(partition).timestamp_at(_position(home, partition, positions))
+              for partition in topic.owned_partitions]
+    return min((stamp for stamp in stamps if stamp is not None), default=None)
 
 
 def _acked(home: Path, partition: int, positions: GroupPositions) -> set[int]:
-    """The group's acked-ahead offsets for a partition.
+    """The group's acked-ahead offsets for a partition."""
+    return positions.acked.setdefault((home, partition), set())
 
-    An offset below the position is dropped as it is read: it is the trace of a crash between the
-    position's write and the set's, and the position already covers it.
+
+def write_commit(home: Path, plan: CommitPlan, positions: GroupPositions = SHARED, *,
+                 logged: bool = False) -> None:
+    """Apply a planned commit to a group partition, and append its new state to the state log.
+
+    `logged` is true when the state log already holds the plan, in the COMPLETE that contained it, so the
+    strand does not append the state after it a second time.
     """
-    if (home, partition) not in positions.acked:
-        path = home / f"{partition:04d}.acked"
-        stored: list[int] = json.loads(path.read_text()) if path.exists() else []
-        positions.acked[(home, partition)] = {
-            offset for offset in stored if offset >= _position(home, partition, positions)}
-    return positions.acked[(home, partition)]
-
-
-def write_commit(home: Path, plan: CommitPlan, positions: GroupPositions = SHARED) -> None:
-    """Write a planned commit into a group's directory. Needs no member, so a journal can replay it.
-
-    A plan behind where the group already is changes nothing: replayed after its first application had
-    already landed, it is a commit the group has made.
-
-    ★ THE POSITION IS WRITTEN BEFORE THE SET. Two files cannot change in one rename, so the order decides
-    what a crash between them leaves: this way, offsets below the new position still in the old set,
-    which `_acked` drops on reading. The other order could lose an acknowledgment.
-    """
-    home.mkdir(parents=True, exist_ok=True)
-    partition = plan.partition
-    if plan.position < _position(home, partition, positions):
+    after = state_after(positions.state_of(home, plan.partition), plan)
+    if after is None:
         return
-    # ★ ACKNOWLEDGMENTS ARE ONLY EVER ADDED. A plan replayed from the journal after later commits have
-    # landed carries an older set, and writing it as it stands would hand those later records out again;
-    # merged with what is already acknowledged, it cannot take one away.
-    acked = {offset for offset in _acked(home, partition, positions) | plan.acked if offset >= plan.position}
-    position = plan.position
-    while position in acked:
-        acked.discard(position)
-        position += 1
-    staged = home / f"{partition:04d}.offset.writing"
-    staged.write_text(str(position))
-    staged.rename(home / f"{partition:04d}.offset")
-    mark_written(home / f"{partition:04d}.offset", directory_changed=True)
-    positions.positions[(home, partition)] = position
-    positions.acked[(home, partition)] = acked
-    acked_path = home / f"{partition:04d}.acked"
-    if acked:
-        staged = acked_path.with_suffix(".acked.writing")
-        staged.write_text(json.dumps(sorted(acked)))
-        staged.rename(acked_path)
-        mark_written(acked_path, directory_changed=True)
-    else:
-        acked_path.unlink(missing_ok=True)
-    # A committed record is finished with, and so is its count of starts.
-    starts = _read_starts(home, partition)
-    kept = {offset: tokens for offset, tokens in starts.items()
-            if int(offset) >= position and int(offset) not in acked}
-    if kept != starts:
-        _write_starts(home, partition, kept)
+    _set_state(home, plan.partition, after, positions, logged=logged)
 
 
-def _read_starts(home: Path, partition: int) -> dict[str, list[str]]:
-    path = home / f"{partition:04d}.attempts"
-    starts: dict[str, list[str]] = json.loads(path.read_text()) if path.exists() else {}
-    return starts
+def _set_state(home: Path, partition: int, state: PartitionState, positions: GroupPositions, *,
+               logged: bool = False) -> None:
+    positions.positions[(home, partition)] = state.position
+    positions.acked[(home, partition)] = state.acked
+    positions.starts[(home, partition)] = state.starts
+    if not logged and positions.state_log is not None:
+        positions.state_log.write_partition(home, partition, state)
 
 
-def _write_starts(home: Path, partition: int, starts: dict[str, list[str]]) -> None:
-    path = home / f"{partition:04d}.attempts"
-    if not starts:
-        path.unlink(missing_ok=True)
-        return
-    staged = path.with_suffix(".attempts.writing")
-    staged.write_text(json.dumps(starts))
-    staged.rename(path)
-    mark_written(path, directory_changed=True)
+def _read_starts(home: Path, partition: int, positions: GroupPositions) -> dict[str, list[str]]:
+    return positions.starts.setdefault((home, partition), {})
 
 
 class MemberState:
@@ -301,9 +321,7 @@ class ConsumerGroup:
         strand a consumer asks first is chosen, so a competing channel is read oldest first across the
         whole server and not only within one strand.
         """
-        stamps = [self._topic.log(partition).timestamp_at(self.position(partition))
-                  for partition in self._topic.owned_partitions]
-        return min((stamp for stamp in stamps if stamp is not None), default=None)
+        return oldest_waiting_ns(self._topic, self._home, self._positions)
 
     @property
     def owned(self) -> list[int]:
@@ -345,11 +363,39 @@ class ConsumerGroup:
             found = self._read_the_due(limit)
         else:
             found = self._read_the_oldest(limit)
+        found = self._cut_the_batch(found)
         if not found:
             self._keep_only_what_we_need()
         if self._keeps_its_partitions:
             self.open_keys.update(record.key for _partition, record in found if record.key is not None)
         return self._remember(found)
+
+    def _cut_the_batch(self, found: list[tuple[int, Record]]) -> list[tuple[int, Record]]:
+        """End a batch before a record past its first that was started before or would pass the budget.
+
+        The budget is POLL_BUDGET_BYTES, the bytes of one poll.
+
+        ★ A BATCH STAYS WITHIN ONE POLL'S BYTES, WHATEVER PARTITIONS IT READ. Each partition's read stops at
+        the budget, so a batch that read 4 MB from one partition could still take a record of up to 64 MB
+        from the next, and its answer would pass the frame limit. The server would fail to send it, and the
+        next poll would build the same batch again. The first record always fits, since the server refuses
+        a record whose answer would not (`server.record_for`).
+
+        ★ A RECORD STARTED BEFORE IS HANDED ALONE. The server counts a batch's starts when it hands the
+        batch over. A consumer that crashes on one record of a batch of ten has therefore been charged a
+        start for nine records it may never have run, so three such crashes would dead-letter all ten.
+        After one crash each record of the batch comes back started, so the server hands each one alone.
+        The record that crashes its consumer then reaches its limit by itself while the rest complete one
+        by one. The records cut away stay unread. The group's next read starts from its position again,
+        so they come back on the next poll.
+        """
+        total = found[0][1].framed_size() if found else 0
+        for index, (partition, record) in enumerate(found[1:], start=1):
+            total += record.framed_size()
+            if (total > POLL_BUDGET_BYTES
+                    or _read_starts(self._home, partition, self._positions).get(str(record.offset))):
+                return found[:index]
+        return found
 
     def _remember(self, found: list[tuple[int, Record]]) -> list[tuple[int, Record]]:
         """Note the highest offset handed out in each partition, which is how far a commit may reach."""
@@ -377,14 +423,20 @@ class ConsumerGroup:
             self.release()
             return []
         found: list[tuple[int, Record]] = []
+        total = 0
         for partition in self.owned:
             start = max(self.position(partition), self._drain_cursor.get(partition, 0))
             acked = self.acked(partition)
             for record in self._topic.log(partition).read_from(start, max_bytes=POLL_BUDGET_BYTES):
+                # The whole poll stays within one budget, as `_cut_the_batch` explains. The cursor stops
+                # before the record left out, so the next poll reads it first.
+                if found and total + record.framed_size() > POLL_BUDGET_BYTES:
+                    return found
                 self._drain_cursor[partition] = record.offset + 1
                 if record.offset in acked:
                     continue
                 if record.key in self.open_keys:
+                    total += record.framed_size()
                     if partition in self._held_back:
                         self._handed_past_held_back.setdefault(partition, set()).add(record.offset)
                     found.append((partition, record))
@@ -435,7 +487,24 @@ class ConsumerGroup:
         """Record where to resume. `next_offset` is the NEXT record to read, not the last one read."""
         self.apply(self.plan_commit(partition, next_offset))
 
-    def plan_commit(self, partition: int, next_offset: int) -> CommitPlan:
+    def plan_steps(self, partition: int, next_offsets: list[int]) -> CommitPlan:
+        """Plan several commits in one partition, in order, as the one plan they add up to.
+
+        Each step is planned against the place the steps before it leave the group, so a batch of
+        records completed together is checked exactly as the same records completed one at a time would
+        be. The plan includes every offset that a draining member committed along the way.
+        """
+        plan: CommitPlan | None = None
+        committing: frozenset[int] = frozenset()
+        for next_offset in next_offsets:
+            plan = self.plan_commit(partition, next_offset, after=plan)
+            committing |= plan.committing
+        if plan is None:
+            raise RequestRefusedError(f"partition {partition}: a COMPLETE with no step in it")
+        return CommitPlan(partition, plan.position, plan.acked, committing)
+
+    def plan_commit(self, partition: int, next_offset: int, *,
+                    after: CommitPlan | None = None) -> CommitPlan:
         """Check a commit, and work out what it does to the group's place, without doing it yet.
 
         Separate from `apply` because COMPLETE journals the plan before applying it (`server._complete`),
@@ -450,18 +519,18 @@ class ConsumerGroup:
         """
         if partition not in self._owned:
             raise PartitionNotHeldError(f"partition {partition} is not held by this consumer")
+        position = self.position(partition) if after is None else after.position
+        acked = set(self.acked(partition) if after is None else after.acked)
         if self._due_by_header:
-            return self._plan_commit_of_one(partition, next_offset - 1)
+            return self._plan_commit_of_one(partition, next_offset - 1, position, acked)
         handed = self._handed.get(partition)
         if handed is None or next_offset > handed + 1:
             raise RequestRefusedError(
                 f"partition {partition}: a commit to {next_offset} passes what this consumer was handed"
                 f" ({'nothing' if handed is None else f'through offset {handed}'})")
-        if next_offset < self.position(partition):
+        if next_offset < position:
             raise RequestRefusedError(
-                f"partition {partition}: a commit to {next_offset} would move the group back from"
-                f" {self.position(partition)}")
-        acked = set(self.acked(partition))
+                f"partition {partition}: a commit to {next_offset} would move the group back from {position}")
         committing: frozenset[int] = frozenset()
         # A draining member skipped records of keys it had not opened; its position may not pass the
         # first of them, or the member that inherits the partition would never be handed it. What it
@@ -480,38 +549,36 @@ class ConsumerGroup:
         return CommitPlan(partition, next_offset,
                           frozenset(offset for offset in acked if offset >= next_offset), committing)
 
-    def _plan_commit_of_one(self, partition: int, offset: int) -> CommitPlan:
+    def _plan_commit_of_one(self, partition: int, offset: int, position: int, acked: set[int]) -> CommitPlan:
         """On a retry topic: commit the one record handed, whatever still waits before it.
 
         The record is added to the acked-ahead set, and the position absorbs it only when every record
         before it is done, so a record waiting out a long delay holds the position, and retention behind
         it, without holding up a single record behind it.
         """
-        if (offset not in self._handed_offsets.get(partition, set()) or offset < self.position(partition)
-                or offset in self.acked(partition)):
+        if offset not in self._handed_offsets.get(partition, set()) or offset < position or offset in acked:
             raise RequestRefusedError(
                 f"partition {partition}: offset {offset} is not a record this consumer is handling")
-        acked = set(self.acked(partition)) | {offset}
-        position = self.position(partition)
+        acked.add(offset)
         while position in acked:
             acked.discard(position)
             position += 1
         return CommitPlan(partition, position, frozenset(acked))
 
-    def apply(self, plan: CommitPlan) -> None:
-        """Carry out a commit this member planned."""
+    def apply(self, plan: CommitPlan, *, logged: bool = False) -> None:
+        """Carry out a commit this member planned; `logged` when the state log holds it already."""
         remaining = self._handed_past_held_back.get(plan.partition, set()) - plan.committing
         self._handed_past_held_back[plan.partition] = remaining
-        write_commit(self._home, plan, self._positions)
+        write_commit(self._home, plan, self._positions, logged=logged)
 
     def attempt(self, partition: int, offset: int, token: str | None) -> int:
         """Count one START of a record by this group, and say how many starts it has had.
 
-        ★ ON DISK, BESIDE THE OFFSET, because the count has to outlive whatever it counts. It lived in the
-        server's memory, which outlives a consumer — so a page that kills the process reading it is
-        still dead-lettered after three starts — but not the server itself: a restart between failures
-        began the count again, and a poison record could be retried for ever. The group's directory
-        already survives both, so the count sits there, written the same rename-into-place way.
+        ★ WE KEEP THE COUNT IN THE STATE LOG, BESIDE THE POSITION, since the count has to outlive the record
+        it counts. It lived in the server's memory alone, which outlives a consumer (so a page that kills
+        the process reading it is still dead-lettered after three starts) but not the server itself. A restart
+        between failures began the count again, so a poison record could be retried forever. The strand
+        appends the group partition's state with the new count to its state log, which survives both.
 
         ★ A START IS COUNTED ONCE, however many times it is ASKED about. A client whose answer was lost
         sends the same request again on a new connection; the token the request carries is what makes
@@ -522,26 +589,35 @@ class ConsumerGroup:
         else would let one consumer charge another's record with failures and see it dead-lettered
         without its handler ever running.
         """
-        if partition not in self._owned:
-            raise PartitionNotHeldError(f"partition {partition} is not held by this consumer")
-        handed = self._handed.get(partition)
-        never_handed = (offset not in self._handed_offsets.get(partition, set()) if self._due_by_header
-                        else handed is None or offset > handed)
-        if never_handed or offset < self.position(partition) or offset in self.acked(partition):
-            raise RequestRefusedError(
-                f"partition {partition}: offset {offset} is not a record this consumer is handling")
-        starts = self._read_starts(partition)
-        tokens = starts.setdefault(str(offset), [])
-        if token is None or token not in tokens:
-            tokens.append(token or uuid.uuid4().hex)
-        self._write_starts(partition, starts)
-        return len(tokens)
+        return self.attempt_many([(partition, offset, token)])[0]
 
-    def _read_starts(self, partition: int) -> dict[str, list[str]]:
-        return _read_starts(self._home, partition)
+    def attempt_many(self, starts: list[tuple[int, int, str | None]]) -> list[int]:
+        """Count the starts of a batch of records, as (partition, offset, token), and say each one's count.
 
-    def _write_starts(self, partition: int, starts: dict[str, list[str]]) -> None:
-        _write_starts(self._home, partition, starts)
+        The group checks every record before it counts any start, so when this member may not start one
+        record of a batch, the group counts no start for any of them. The strand appends each partition's
+        new state to its state log once.
+        """
+        for partition, offset, _token in starts:
+            if partition not in self._owned:
+                raise PartitionNotHeldError(f"partition {partition} is not held by this consumer")
+            handed = self._handed.get(partition)
+            never_handed = (offset not in self._handed_offsets.get(partition, set()) if self._due_by_header
+                            else handed is None or offset > handed)
+            if never_handed or offset < self.position(partition) or offset in self.acked(partition):
+                raise RequestRefusedError(
+                    f"partition {partition}: offset {offset} is not a record this consumer is handling")
+        states = {partition: self._positions.state_of(self._home, partition)
+                  for partition, _offset, _token in starts}
+        counts: list[int] = []
+        for partition, offset, token in starts:
+            tokens = states[partition].starts.setdefault(str(offset), [])
+            if token is None or token not in tokens:
+                tokens.append(token or uuid.uuid4().hex)
+            counts.append(len(tokens))
+        for partition, state in states.items():
+            _set_state(self._home, partition, state, self._positions)
+        return counts
 
     def release(self) -> None:
         """Give up every partition — a clean shutdown. A crash does the same thing, via the kernel."""

@@ -53,6 +53,7 @@ import bisect
 import logging
 import struct
 import threading
+from array import array
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -82,6 +83,10 @@ _NAME_DIGITS = 20
 
 #: A record begins with its offset, which is how a segment finds its footing again past a corrupt one.
 _OFFSET = struct.Struct("<Q")
+#: The array typecode of a record's timestamp in nanoseconds: a signed 64-bit integer.
+_STAMP_TYPECODE = "q"
+#: The timestamp we keep for an offset LOST to corruption, which no longer has a record with a write time.
+_LOST_STAMP = 0
 
 
 @dataclass
@@ -93,6 +98,10 @@ class _Segment:
     #: (start, end) byte range of each offset's record, in offset order; None for an offset LOST to
     #: corruption, which still counts, so the offsets after it keep their meaning.
     spans: list[tuple[int, int] | None] = field(default_factory=list)
+    #: When each offset's record was written, in nanoseconds, in the same order as `spans`; zero for a LOST
+    #: offset. A consumer that chooses the oldest record waiting across partitions asks for these on every
+    #: NEXT, so we keep them in memory, eight bytes a record. A request for one reads no segment file.
+    stamps: array[int] = field(default_factory=lambda: array(_STAMP_TYPECODE))
     #: where the last whole record ends — and so where the next one is written.
     end: int = 0
     #: What seals the records this segment holds. None only where a caller asked for plaintext.
@@ -117,6 +126,7 @@ class _Segment:
             following, found = _record_at(raw, at, expected, seal)
             if found is _Found.WHOLE:
                 segment.spans.append((at, following))
+                segment.stamps.append(frame_timestamp_ns(raw[at:at + HEADER_BYTES]))
                 at = following
                 continue
             resumed = _next_whole_record(raw, at + 1, expected, seal)
@@ -134,12 +144,17 @@ class _Segment:
                 # after it rather than reusing one a group may have committed past.
                 at, resumed_offset = following, expected + 1
             log.error("%s: offset(s) %d to %d are damaged and lost", path, expected, resumed_offset - 1)
-            segment.spans.extend([None] * (resumed_offset - expected))
+            segment.mark_lost(resumed_offset - expected)
         segment.end = at
         if at < len(raw):
             with path.open("r+b") as handle:
                 handle.truncate(at)
         return segment
+
+    def mark_lost(self, count: int) -> None:
+        """Count `count` offsets after the last one as LOST: they keep their place, with no record."""
+        self.spans.extend([None] * count)
+        self.stamps.extend([_LOST_STAMP] * count)
 
     def write(self, record: Record) -> int:
         offset = self.next_offset
@@ -147,6 +162,7 @@ class _Segment:
         with self.path.open("ab") as handle:
             handle.write(framed)
         self.spans.append((self.end, self.end + len(framed)))
+        self.stamps.append(frame_timestamp_ns(framed))
         self.end += len(framed)
         return offset
 
@@ -183,23 +199,23 @@ class _Segment:
         return records, len(raw), self.base_offset + index
 
     def timestamp_from(self, offset: int) -> int | None:
-        """When the first record here at or after `offset` was written, read from its header alone."""
-        for span in self.spans[max(offset - self.base_offset, 0):]:
-            if span is not None:
-                with self.path.open("rb") as handle:
-                    handle.seek(span[0])
-                    return frame_timestamp_ns(handle.read(HEADER_BYTES))
+        """When the first record here at or after `offset` was written, from the stamps kept in memory."""
+        for index in range(max(offset - self.base_offset, 0), len(self.spans)):
+            if self.spans[index] is not None:
+                return self.stamps[index]
         return None
 
     def newest_timestamp_ns(self) -> int | None:
-        """When the last record still readable here was written, or None for a segment with none."""
-        for span in reversed(self.spans):
-            if span is not None:
-                with self.path.open("rb") as handle:
-                    handle.seek(span[0])
-                    return Record.unframed(handle.read(span[1] - span[0]), 0,
-                                           self.seal)[0].timestamp_ns
+        """When the last record still readable here was written, or None for a segment with no record."""
+        for index in range(len(self.spans) - 1, -1, -1):
+            if self.spans[index] is not None:
+                return self.stamps[index]
         return None
+
+
+def _base_offset_of(segment: _Segment) -> int:
+    """The key a log searches its segments by: the first offset each one holds."""
+    return segment.base_offset
 
 
 class _Found(Enum):
@@ -321,13 +337,12 @@ class PartitionLog:
     def timestamp_at(self, offset: int) -> int | None:
         """When the first readable record at or after `offset` was written; None when there is none.
 
-        Reads that record's header and nothing else, so asking it of every partition costs a few dozen
-        bytes apiece however large the records are.
+        We keep each segment's record stamps in memory, so a call for every partition reads no file.
         """
         if offset >= self._readable:
             return None
         offset = max(offset, self.first_offset)
-        index = bisect.bisect_right([segment.base_offset for segment in self._segments], offset) - 1
+        index = bisect.bisect_right(self._segments, offset, key=_base_offset_of) - 1
         for segment in self._segments[index:]:
             stamp = segment.timestamp_from(offset)
             if stamp is not None:
@@ -355,7 +370,7 @@ class PartitionLog:
         # Never past the last record on the disk, however the read began.
         max_records = (self._readable - offset if max_records is None
                        else min(max_records, self._readable - offset))
-        index = bisect.bisect_right([segment.base_offset for segment in self._segments], offset) - 1
+        index = bisect.bisect_right(self._segments, offset, key=_base_offset_of) - 1
         records: list[Record] = []
         budget, wanted = max_bytes, max_records
         for segment in self._segments[index:]:
@@ -421,7 +436,7 @@ class PartitionLog:
             if missing > 0:
                 log.error("%s: offset(s) %d to %d were in a damaged tail and are lost", segment.path,
                           segment.next_offset, following.base_offset - 1)
-                segment.spans.extend([None] * missing)
+                segment.mark_lost(missing)
 
     def _new_segment(self, base_offset: int) -> _Segment:
         path = self._directory / f"{base_offset:0{_NAME_DIGITS}d}.log"

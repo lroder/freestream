@@ -38,6 +38,14 @@ import struct
 from dataclasses import dataclass, field
 from typing import Any, Self
 
+#: The most records a consumer may ask for in one NEXT. The server also ends a batch at the bytes of one poll
+#: (`consumer_group.POLL_BUDGET_BYTES`), so this limit decides a batch's size only when its records are small.
+MAX_BATCH_RECORDS = 1000
+
+#: The field of a HELLO's answer in which a server says it takes batched NEXT, COMPLETE and PRODUCE requests.
+#: A server from before 2026-12-08 leaves it out, and a client then sends one record per request.
+TAKES_BATCHES = "batches"
+
 _PREFIX = struct.Struct("<II")
 PREFIX_BYTES = _PREFIX.size
 

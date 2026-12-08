@@ -43,12 +43,17 @@ await transport.run(stop=stop)
   registered with `delayed_retry=True` may raise `RetryLater(timedelta(...))`: the record waits on
   `<channel>.retry` and is handed back no sooner than the delay, and nothing behind it waits meanwhile.
   `retry.` and `dead.` are FreeStream's header prefixes.
+- **A quick handler can run in batches.** When a registration sets `batch_size=50`, the transport takes up
+  to 50 records in one request and completes them in another, while the handler still sees one record at a
+  time. The server's CPU per record falls about as far as the batch is long, so we recommend batches for a
+  handler that takes milliseconds. For a handler that takes seconds, we keep the default of one, since a
+  larger batch would leave the other members of its group waiting for the member that took it.
 
 ## Running the server
 
 ```sh
 uv venv --python 3.14t .venv-3.14t
-uv pip install --python .venv-3.14t/bin/python "freestream @ git+https://github.com/lroder/freestream.git@v1.0.2"
+uv pip install --python .venv-3.14t/bin/python "freestream @ git+https://github.com/lroder/freestream.git@v1.0.3"
 .venv-3.14t/bin/python -m freestream.sealing /var/lib/freestream/eventstream.key   # once
 .venv-3.14t/bin/python -m freestream --socket /var/lib/freestream/eventstream.sock \
     --root /var/lib/freestream/eventstream --key-file /var/lib/freestream/eventstream.key \
@@ -68,7 +73,7 @@ release branch, so no fix exists only on an old version. Pin a tag, never a bran
 file that installs FreeStream, and take a fix by moving the pin:
 
 ```
-freestream @ git+https://github.com/lroder/freestream.git@v1.0.2
+freestream @ git+https://github.com/lroder/freestream.git@v1.0.3
 ```
 
 The name `freestream` on PyPI belongs to an unrelated project, so FreeStream installs from this repository.

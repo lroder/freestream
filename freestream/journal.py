@@ -6,21 +6,25 @@ the input, and those are several writes to several files. A server killed betwee
 some outputs written and the input not committed: the input is handed out again, the handler runs
 again, and its outputs go out a second time, which is the duplicate COMPLETE exists to prevent.
 
-So the server writes the whole COMPLETE into one journal file first, by rename, and that rename is the
-point at which it happened. Then it applies the entry and deletes the file. A server that starts and
-finds an entry applies it again, and the second application changes nothing the first one made:
+The server therefore appends the whole COMPLETE to its strand's state log first (`state_log.py`). That append
+is the moment the COMPLETE happened. The server then applies the entry and appends a record that the entry is
+done. A server that starts and finds an entry not done applies it again, and we wrote the second application
+so that it changes nothing the first one made:
 
   · each output is appended with `Topic.produce_once` under the producer id `complete.<entry id>` and
     its position in the entry as the sequence, so an output the first application already wrote is
     recognized in the log and not written again;
   · the commit is written as the effect the member worked out (`CommitPlan`), not the offset it asked
     for, because what a DRAINING member skipped lives only in that member, which is gone by the time a
-    replay runs; and a plan behind where the group already is changes nothing (`write_commit`).
+    replay runs; and a plan behind where the group already is changes nothing (`state_after`).
 
-    <root>/.journal/<entry id>.complete     one entry: an 8-byte length, a JSON header, the output bodies
+An entry is encoded as an 8-byte length, a JSON header and the output bodies. Until 2026-12-08 each entry was
+a file of its own, sealed whole:
 
-The directory name starts with a dot, which no topic name may (`registry.is_valid_name`), so it can
-never collide with a topic.
+    <root>/.journal/<entry id>.complete
+
+The server reads any such file once, on the first start after the upgrade, and removes the directory
+(`pending_entries`, `state_log.recover`).
 """
 from __future__ import annotations
 
@@ -31,7 +35,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from .consumer_group import CommitPlan
-from .durability import mark_written
 from .record import Record, Sealer
 from .topic import JOURNAL_PRODUCER_PREFIX
 
@@ -105,22 +108,6 @@ class JournalEntry:
 
 #: What a sealed journal entry is bound to, so a sealed record could never be taken for one.
 _JOURNAL_BINDING = b"freestream journal entry"
-
-
-def write_entry(root: Path, entry: JournalEntry, seal: Sealer | None) -> Path:
-    """Write an entry by rename, which is the moment its COMPLETE happened. Returns its path.
-
-    Sealed whole when the server has a seal: an entry carries the outputs' bodies, which are pages.
-    """
-    directory = root / JOURNAL_DIRECTORY
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / f"{entry.entry_id}.complete"
-    staged = path.with_suffix(".writing")
-    encoded = entry.encoded()
-    staged.write_bytes(seal.seal(encoded, _JOURNAL_BINDING) if seal is not None else encoded)
-    staged.rename(path)
-    mark_written(path, directory_changed=True)
-    return path
 
 
 def pending_entries(root: Path, seal: Sealer | None) -> list[tuple[Path, JournalEntry]]:

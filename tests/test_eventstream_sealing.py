@@ -11,10 +11,11 @@ import pytest
 
 from freestream import __main__ as eventstream_entry
 from freestream.consumer_group import CommitPlan
-from freestream.journal import JournalEntry, JournalOutput, pending_entries, write_entry
+from freestream.journal import JournalEntry, JournalOutput
 from freestream.partition_log import PartitionLog
 from freestream.record import CorruptRecordError, Record
 from freestream.sealing import Seal, UnopenableError, load_key, new_key_file
+from freestream.state_log import StateLog, recover, state_log_directory
 
 PLAINTEXT = b"page 3 of a fabricated document, account 0000-1234-5678"
 
@@ -53,15 +54,17 @@ def test_an_unsealed_record_does_not_pass_for_a_sealed_one():
         Record.unframed(framed, 0, Seal.with_a_new_key())
 
 
-def test_a_journal_entry_is_sealed_on_disk_and_opens_under_its_key(tmp_path):
+def test_a_complete_in_the_state_log_is_sealed_on_disk_and_opens_under_its_key(tmp_path):
+    """A COMPLETE carries its outputs' bodies, which are pages, so the state log seals it like any record."""
     seal = Seal.with_a_new_key()
     entry = JournalEntry.new("to.read", "readers", CommitPlan(0, 1, frozenset()),
                              (JournalOutput("work", Record(value=PLAINTEXT)),))
-    path = write_entry(tmp_path, entry, seal)
-    assert PLAINTEXT not in path.read_bytes()
-    assert pending_entries(tmp_path, seal) == [(path, entry)]
+    directory = state_log_directory(tmp_path, 1, 0)
+    StateLog(directory, seal).write_complete(entry)
+    assert all(PLAINTEXT not in segment.read_bytes() for segment in directory.glob("*.log"))
+    assert recover(tmp_path, seal).pending == {entry.entry_id: entry}
     with pytest.raises(UnopenableError):
-        pending_entries(tmp_path, Seal.with_a_new_key())
+        recover(tmp_path, Seal.with_a_new_key())
 
 
 def test_a_key_file_is_the_owners_alone_and_is_never_overwritten(tmp_path):

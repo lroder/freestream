@@ -15,7 +15,7 @@ import pytest
 
 from freestream.client import FreeStreamClient
 from freestream.consumer import as_produced
-from freestream.consumer_group import CommitPlan, ConsumerGroup, write_commit
+from freestream.consumer_group import CommitPlan, ConsumerGroup, PartitionState, state_after
 from freestream.interface.channel import Channel, Delivery
 from freestream.interface.transport import RetryLater
 from freestream.record import RETRY_ATTEMPTS_HEADER, RETRY_KEY_HEADER, RETRY_NOT_BEFORE_HEADER, Record
@@ -132,14 +132,13 @@ def test_a_retry_group_commits_only_records_it_was_handed(tmp_path):
         group.attempt(0, 1, None)
 
 
-def test_a_commit_replayed_from_the_journal_never_takes_an_acknowledgment_back(tmp_path):
+def test_a_commit_replayed_from_the_journal_never_takes_an_acknowledgment_back():
     """A plan journaled before later commits landed carries an older acked set; it must add, never remove."""
-    home = tmp_path / "groups" / "g"
-    write_commit(home, CommitPlan(0, 0, frozenset({3, 5})))
-    write_commit(home, CommitPlan(0, 0, frozenset({3})))
-    assert sorted((home / "0000.acked").read_text().strip("[]").split(", ")) == ["3", "5"]
-    write_commit(home, CommitPlan(0, 3, frozenset()))
-    assert ((home / "0000.offset").read_text(), (home / "0000.acked").read_text()) == ("4", "[5]")
+    state = state_after(PartitionState(), CommitPlan(0, 0, frozenset({3, 5})))
+    state = state_after(state, CommitPlan(0, 0, frozenset({3})))
+    assert state is not None and state.acked == {3, 5}
+    state = state_after(state, CommitPlan(0, 3, frozenset()))
+    assert state is not None and (state.position, state.acked) == (4, {5})
 
 
 def test_a_record_as_produced_has_its_key_back_and_no_retry_headers():

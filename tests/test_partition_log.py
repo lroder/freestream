@@ -8,6 +8,7 @@ garbage off the end of a partial append and hand it to a consumer as real work.
 import struct
 import threading
 import zlib
+from pathlib import Path
 
 import pytest
 
@@ -478,3 +479,36 @@ def test_a_sealed_segment_on_disk_holds_no_plaintext(tmp_path):
     on_disk = b"".join(path.read_bytes() for path in (tmp_path / "p0").glob("*.log"))
     assert b"123-45-6789" not in on_disk and b"doc-1" not in on_disk
     assert PartitionLog(tmp_path / "p0", seal=seal).read_from(0)[0].headers == {"page": "3"}
+
+
+def test_a_records_age_is_known_without_reading_its_segment(tmp_path, monkeypatch):
+    """A consumer choosing the oldest record across partitions asks every partition's log on every NEXT, so
+    each segment keeps its records' stamps in memory, the newest one too, and asking opens no file."""
+    log = PartitionLog(tmp_path / "p", seal=None)
+    log.append(Record(value=b"first", timestamp_ns=1_000))
+    log.append(Record(value=b"second", timestamp_ns=2_000))
+
+    def no_reading(*_args, **_kwargs):
+        raise AssertionError("the segment file was opened")
+    monkeypatch.setattr(Path, "open", no_reading)
+
+    assert (log.timestamp_at(0), log.timestamp_at(1), log.timestamp_at(2)) == (1_000, 2_000, None)
+    assert log._segments[0].newest_timestamp_ns() == 2_000
+
+
+def test_a_reopened_log_knows_its_records_ages_and_skips_a_lost_one(tmp_path):
+    """Opening a segment rebuilds the stamps from the records' headers; a record lost to corruption has no
+    age, and asking from its offset answers with the next whole record's."""
+    log = PartitionLog(tmp_path / "p", seal=None)
+    for stamp in (1_000, 2_000, 3_000):
+        log.append(Record(value=b"page", timestamp_ns=stamp))
+    segment = log._segments[0]
+    _start, end = segment.spans[1]
+    damaged = bytearray(segment.path.read_bytes())
+    damaged[end - 1] ^= 0xFF
+    segment.path.write_bytes(bytes(damaged))
+
+    reopened = PartitionLog(tmp_path / "p", seal=None)
+
+    assert reopened._segments[0].spans[1] is None
+    assert (reopened.timestamp_at(0), reopened.timestamp_at(1)) == (1_000, 3_000)

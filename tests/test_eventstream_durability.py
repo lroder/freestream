@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 
+from freestream import client as client_module
 from freestream import durability as durability_module
 from freestream.client import FreeStreamClient, Output
 from freestream.durability import Durability, flush_now, mark_written
@@ -204,7 +205,7 @@ async def test_a_produce_is_answered_and_readable_only_once_it_is_on_the_disk(se
         await reader.close()
 
 
-async def test_a_connections_produces_share_a_flush_and_keep_their_order(served, gate):
+async def test_a_connections_produces_share_a_flush_and_keep_their_order(served, gate, monkeypatch):
     """The connection reads its next produce while the last waits for its flush, so a producer that keeps
     several in flight is answered by far fewer flushes than records, in the order it sent them.
 
@@ -212,6 +213,8 @@ async def test_a_connections_produces_share_a_flush_and_keep_their_order(served,
     and not the disk's: the held flush, and one more for everything written during it. It used to count
     free-running flushes under 100, which a fast enough disk could exceed."""
     running, socket_path = served
+    # Every produce goes as a request of its own, so the server, not the client's batching, shares them.
+    monkeypatch.setattr(client_module, "PRODUCE_REQUESTS_IN_FLIGHT", 1000)
     owner = running.strand_for("work", 0)
     log = owner._topic("work").log(0)
     passes_before = owner.durability.passes
@@ -257,28 +260,28 @@ async def test_a_completes_outputs_are_on_the_disk_when_it_is_answered(served, g
 
 
 async def test_an_output_that_failed_leaves_the_ones_before_it_flushed_and_recorded(served, monkeypatch):
-    """When the second output's append fails, the first is flushed and written into the entry as landed, and
-    the strand finishing the entry sends only the second."""
+    """When the second output's append fails, the first is flushed and recorded as landed in the state log,
+    and the strand finishing the entry sends only the second."""
     from freestream import strand as strand_module
-    from freestream.journal import pending_entries
     running, socket_path = served
     monkeypatch.setattr(strand_module, "FINISH_FIRST_WAIT_SECONDS", 0.5)
-    real_append, failures = strand_module.Strand.append, []
+    real_write, failures = strand_module.Strand._write, []
 
     def failing_once_on_the_second(self, channel, partition, record, producer, sequence):
         if channel == "done" and sequence == 1 and not failures:
             failures.append(sequence)
             raise OSError(28, "No space left on device")
-        return real_append(self, channel, partition, record, producer, sequence)
-    monkeypatch.setattr(strand_module.Strand, "append", failing_once_on_the_second)
+        return real_write(self, channel, partition, record, producer, sequence)
+    monkeypatch.setattr(strand_module.Strand, "_write", failing_once_on_the_second)
     producer, worker = FreeStreamClient(socket_path), FreeStreamClient(socket_path)
     try:
         await producer.produce("work", value=b"page 1")
         partition, record = await worker.next("work", "workers", wait=True)
         await worker.complete("work", "workers", partition, record.offset + 1,
                               [Output("done", b"first"), Output("done", b"second")])
-        recorded = [sorted(entry.landed) for _path, entry in pending_entries(running.root, running.seal)]
-        await _until(lambda: not list((running.root / ".journal").glob("*.complete")))
+        recorded = [sorted(entry.landed) for strand in running.strands
+                    for entry in strand._unfinished.values()]
+        await _until(lambda: not any(strand._unfinished for strand in running.strands))
         outputs = []
         for _ in range(3):
             taken = await producer.next("done", "readers", wait=False)
