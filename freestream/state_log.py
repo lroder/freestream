@@ -164,13 +164,17 @@ class RecoveredState:
     pending: dict[str, JournalEntry] = field(default_factory=dict)
     #: The state logs, legacy files and journal entries read, to delete once the new run's logs are flushed.
     retired: list[Path] = field(default_factory=list)
+    #: The group partitions the log being replayed has written, the only ones its FORGET records reach.
+    written_by_this_log: set[GroupPartition] = field(default_factory=set)
 
     def apply(self, record_type: str, value: bytes) -> None:
         """Replay one state log record."""
         if record_type == StateRecord.PARTITION:
             described = json.loads(value)
-            self.partitions[(described["channel"], described["group"], described["partition"])] = (
-                PartitionState(described["position"], set(described["acked"]), described["starts"]))
+            key = (described["channel"], described["group"], described["partition"])
+            self.partitions[key] = PartitionState(described["position"], set(described["acked"]),
+                                                  described["starts"])
+            self.written_by_this_log.add(key)
         elif record_type == StateRecord.COMPLETE:
             self.apply_complete(JournalEntry.decoded(value))
         elif record_type == StateRecord.LANDED:
@@ -183,15 +187,26 @@ class RecoveredState:
             self.pending.pop(value.decode(), None)
         elif record_type == StateRecord.FORGET_GROUP:
             described = json.loads(value)
-            forgotten = (described["channel"], described["group"])
-            for key in [key for key in self.partitions if key[:2] == forgotten]:
-                del self.partitions[key]
+            self._forget(lambda key: key[:2] == (described["channel"], described["group"]))
         elif record_type == StateRecord.FORGET_TOPIC:
             channel = value.decode()
-            for key in [key for key in self.partitions if key[0] == channel]:
-                del self.partitions[key]
+            self._forget(lambda key: key[0] == channel)
         else:
             log.error("a state log holds a record of unknown type %r; it is skipped", record_type)
+
+    def _forget(self, matches: Callable[[GroupPartition], bool]) -> None:
+        """Drop the matching partitions this log wrote.
+
+        ★ A FORGET REACHES ONLY ITS OWN LOG'S PARTITIONS. Every strand writes a FORGET when a group or topic
+        goes, while the server replays the logs one strand after another, not in the order they were
+        written. A group deleted and then consumed again on strand 0 would otherwise lose its new position
+        to strand 1's older FORGET, replayed later, and start again from offset 0. Within a run one strand
+        owns each partition, and each run starts by writing every partition's state into its owner's log, so
+        every record about a partition still alive sits in the same log as any FORGET that should reach it.
+        """
+        for key in [key for key in self.written_by_this_log if matches(key)]:
+            self.partitions.pop(key, None)
+            self.written_by_this_log.discard(key)
 
     def apply_complete(self, entry: JournalEntry) -> None:
         """A COMPLETE commits its input as the live server did, and waits for its outputs to land."""
@@ -199,6 +214,7 @@ class RecoveredState:
         after = state_after(self.partitions.get(key, PartitionState()), entry.plan)
         if after is not None:
             self.partitions[key] = after
+        self.written_by_this_log.add(key)
         self.pending[entry.entry_id] = entry
 
 
@@ -227,6 +243,7 @@ def _replay_log(directory: Path, seal: Sealer | None, recovered: RecoveredState)
     that open is lost, which the partition log reports as an error.
     """
     state_log = PartitionLog(directory, seal=seal)
+    recovered.written_by_this_log = set()
     offset, replayed = state_log.first_offset, 0
     while records := state_log.read_from(offset, max_bytes=REPLAY_BUDGET_BYTES):
         for record in records:

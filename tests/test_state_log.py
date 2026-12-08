@@ -7,9 +7,10 @@ import pytest
 
 from freestream import partition_log
 from freestream.client import FreeStreamClient, Output
+from freestream.consumer_group import PartitionState
 from freestream.sealing import Seal, UnopenableError
 from freestream.server import EventStreamServer
-from freestream.state_log import STATE_DIRECTORY, recover
+from freestream.state_log import STATE_DIRECTORY, StateLog, group_home, recover, state_log_directory
 from tests.eventually import eventually
 
 KEY = os.urandom(32)
@@ -142,3 +143,27 @@ async def test_a_server_stops_on_a_state_log_its_key_does_not_open(tmp_path):
         EventStreamServer(root, strands=2, key=os.urandom(32))
 
     assert sorted((root / STATE_DIRECTORY).iterdir())[:len(logs)] == logs
+
+
+def test_a_forget_from_one_strand_leaves_a_group_another_strand_took_up_again(tmp_path):
+    """★ THE LOGS REPLAY IN STRAND ORDER, NOT IN THE ORDER THEY WERE WRITTEN. Strand 1 forgot the group
+    when it was deleted, and strand 0 then wrote its position after a consumer joined it again. Strand 1's
+    log replays last, so its FORGET reaches only the partitions strand 1 wrote."""
+    seal = Seal(KEY)
+    home = group_home(tmp_path, "work", "workers")
+    StateLog(state_log_directory(tmp_path, 1, 1), seal).forget_group("work", "workers")
+    StateLog(state_log_directory(tmp_path, 1, 0), seal).write_partition(home, 0, PartitionState(position=5))
+
+    assert recover(tmp_path, seal).partitions[("work", "workers", 0)].position == 5
+
+
+def test_a_forget_drops_the_partitions_its_own_log_wrote(tmp_path):
+    seal = Seal(KEY)
+    home = group_home(tmp_path, "work", "workers")
+    state_log = StateLog(state_log_directory(tmp_path, 1, 0), seal)
+    state_log.write_partition(home, 0, PartitionState(position=5))
+    state_log.forget_group("work", "workers")
+    state_log.write_partition(group_home(tmp_path, "done", "workers"), 0, PartitionState(position=2))
+    state_log.forget_topic("done")
+
+    assert recover(tmp_path, seal).partitions == {}
