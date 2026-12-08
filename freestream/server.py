@@ -160,25 +160,33 @@ class EventStreamServer:
         The outputs are appended in order, and then every strand that took one flushes; only then does the
         entry record them as landed, since a replay skips a landed output and must never skip one a power cut
         erased. When an append fails, the outputs before it are flushed and recorded in the state log,
-        so finishing the entry later skips them by number. An output the entry already records is not sent
-        again.
+        so when the server finishes the entry later, it skips them by number. The server does not send an
+        output again that the entry already records as landed.
         """
+        by_owner: dict[int, list[tuple[int, int]]] = {}
+        for sequence, output in enumerate(entry.outputs):
+            if sequence in entry.landed:
+                continue
+            partition = partition_for(output.record.key, self.registry.get(output.channel).partitions,
+                                      producer=entry.producer, sequence=sequence)
+            by_owner.setdefault(self.strand_for(output.channel, partition).number, []).append(
+                (sequence, partition))
+        owners = [self.strands[number] for number in by_owner]
+        # Each owner takes its outputs in one message, in the entry's order. The owners work at once.
+        written = await asyncio.gather(*(strand.ask(owner, owner.append_many, [
+            (entry.outputs[sequence].channel, partition, entry.outputs[sequence].record, entry.producer,
+             sequence) for sequence, partition in by_owner[owner.number]]) for owner in owners))
         appended: list[tuple[int, int, int, Strand]] = []
-        try:
-            for sequence, output in enumerate(entry.outputs):
-                if sequence in entry.landed:
-                    continue
-                partition = partition_for(output.record.key, self.registry.get(output.channel).partitions,
-                                          producer=entry.producer, sequence=sequence)
-                owner = self.strand_for(output.channel, partition)
-                offset = await strand.ask(owner, owner.append, output.channel, partition, output.record,
-                                          entry.producer, sequence)
-                appended.append((sequence, partition, offset, owner))
-        except Exception:
-            await self._record_landed(strand, entry, appended)
-            strand.state_log.write_landed(entry)
-            raise
+        failures = []
+        for owner, (offsets, failure) in zip(owners, written, strict=True):
+            appended += [(sequence, partition, offset, owner) for (sequence, partition), offset
+                         in zip(by_owner[owner.number], offsets, strict=False)]
+            if failure is not None:
+                failures.append(failure)
         await self._record_landed(strand, entry, appended)
+        if failures:
+            strand.state_log.write_landed(entry)
+            raise failures[0]
         return [list(entry.landed[sequence]) for sequence in range(len(entry.outputs))]
 
     @staticmethod
@@ -199,7 +207,7 @@ class EventStreamServer:
 
     @staticmethod
     def _strand_number_for(channel: str, partition: int, count: int) -> int:
-        """The number of the strand `strand_for` will name, worked out before the strands exist."""
+        """The number of the strand that `strand_for` will return, worked out before the strands exist."""
         return (zlib.crc32(channel.encode()) + partition) % count
 
     def _start_the_state_logs(
@@ -225,7 +233,7 @@ class EventStreamServer:
             home = group_home(self._root, channel, group)
             state_logs[number].write_partition(home, partition, state)
             seeds[number].append((home, partition, state))
-        os.sync()        # the outputs and the new logs reach the disk before what promised them goes
+        os.sync()        # the outputs and new logs are on the disk before the old logs that promised them go
         retire(recovered.retired, self._root)
         return state_logs, seeds
 

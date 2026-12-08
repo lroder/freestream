@@ -552,3 +552,18 @@ def test_a_commit_forgets_the_starts_of_what_it_passed(tmp_path):
     assert consumer_group_module.SHARED.state_of(home, partition).starts == {str(offset): ["start-1"]}
     consumer.commit(partition, offset + 1)
     assert consumer_group_module.SHARED.state_of(home, partition).starts == {}
+
+
+def test_a_batch_stays_within_one_polls_bytes_across_partitions(tmp_path, monkeypatch):
+    """★ EACH PARTITION'S READ TAKES AT LEAST ONE RECORD, so a batch that read to the budget in one partition
+    could take a record of any size from the next, and its answer could pass the frame limit. The batch is
+    cut where it would pass the budget, keeping its first record whatever its size."""
+    monkeypatch.setattr(consumer_group_module, "POLL_BUDGET_BYTES", 3000)
+    group = _consumer(_topic(tmp_path, partitions=2), tmp_path)
+    records = [(partition, Record(value=b"x" * 1000, offset=offset))
+               for offset, partition in enumerate((0, 0, 1, 1))]
+    huge = [(0, Record(value=b"x" * 5000, offset=0)), (1, Record(value=b"x" * 10, offset=1))]
+
+    assert [record.offset for _partition, record in group._cut_the_batch(records)] == [0, 1]
+    assert [record.offset for _partition, record in group._cut_the_batch(huge)] == [0]
+

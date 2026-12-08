@@ -85,7 +85,7 @@ _NAME_DIGITS = 20
 _OFFSET = struct.Struct("<Q")
 #: The array typecode of a record's timestamp in nanoseconds: a signed 64-bit integer.
 _STAMP_TYPECODE = "q"
-#: The timestamp kept for an offset LOST to corruption, which has no record to have been written.
+#: The timestamp we keep for an offset LOST to corruption, which no longer has a record with a write time.
 _LOST_STAMP = 0
 
 
@@ -99,8 +99,8 @@ class _Segment:
     #: corruption, which still counts, so the offsets after it keep their meaning.
     spans: list[tuple[int, int] | None] = field(default_factory=list)
     #: When each offset's record was written, in nanoseconds, in the same order as `spans`; zero for a LOST
-    #: offset. A consumer choosing the oldest record waiting across partitions asks for these on every NEXT,
-    #: so they are kept in memory, eight bytes a record, and asking costs no read of the segment file.
+    #: offset. A consumer that chooses the oldest record waiting across partitions asks for these on every
+    #: NEXT, so we keep them in memory, eight bytes a record. A request for one reads no segment file.
     stamps: array[int] = field(default_factory=lambda: array(_STAMP_TYPECODE))
     #: where the last whole record ends — and so where the next one is written.
     end: int = 0
@@ -337,7 +337,7 @@ class PartitionLog:
     def timestamp_at(self, offset: int) -> int | None:
         """When the first readable record at or after `offset` was written; None when there is none.
 
-        Each segment keeps its records' stamps in memory, so asking this of every partition reads no file.
+        We keep each segment's record stamps in memory, so a call for every partition reads no file.
         """
         if offset >= self._readable:
             return None

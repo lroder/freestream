@@ -1,8 +1,8 @@
 """Each strand's state log: every change to its groups' state, appended, and read back only on starting.
 
-A consumed record used to change four files. The COMPLETE that finished it was written to a journal file of
-its own, then the group's offset file was rewritten by rename, then the file of start counts was written and
-removed again, and at the end the journal file was deleted. Each create, rename and delete changed a
+For each consumed record, the server used to change four files. It wrote the COMPLETE that finished the record
+to a journal file of its own, then rewrote the group's offset file by rename, then wrote and removed again the
+file of start counts. At the end it deleted the journal file. Each create, rename and delete changed a
 directory, so each flush also synced the directories, and a COMPLETE waited on two flushes. Under consumer
 load on the development box, the server spent about a quarter of its CPU and most of its waiting on that
 filesystem work (2026-12-08).
@@ -19,7 +19,7 @@ crash like any topic:
   · COMPLETE     a COMPLETE as the journal kept it: the commit plan, and every output with its body. The
                  append is the moment the COMPLETE happened, as the journal file's rename was.
   · LANDED       which of an entry's outputs have landed, written when an attempt to land them failed.
-  · DONE         every output of an entry has landed, so a replay has nothing left to do for it.
+  · DONE         every output of an entry has landed, so a replay need not do anything for that entry.
   · FORGET-GROUP and FORGET-TOPIC   a group or a topic the operator removed: its state goes with it.
 
 ★ THE SERVER READS THE LOGS ONLY AS IT STARTS. A strand keeps its groups' state in memory
@@ -54,7 +54,7 @@ from .sealing import UnopenableError
 log = logging.getLogger(__name__)
 
 #: The directory under the server's root that holds every strand's state log. Its name starts with a dot,
-#: which no topic name may (`registry.is_valid_name`), so it can never collide with a topic.
+#: which no topic name may start with (`registry.is_valid_name`), so it can never collide with a topic.
 STATE_DIRECTORY = ".state"
 
 #: How many bytes of a state log the server reads into memory at once while it replays the log on starting.
@@ -164,7 +164,8 @@ class RecoveredState:
     pending: dict[str, JournalEntry] = field(default_factory=dict)
     #: The state logs, legacy files and journal entries read, to delete once the new run's logs are flushed.
     retired: list[Path] = field(default_factory=list)
-    #: The group partitions the log being replayed has written, the only ones its FORGET records reach.
+    #: The group partitions that the log being replayed wrote. The server applies that log's FORGETs to
+    #: these alone.
     written_by_this_log: set[GroupPartition] = field(default_factory=set)
 
     def apply(self, record_type: str, value: bytes) -> None:
@@ -197,19 +198,20 @@ class RecoveredState:
     def _forget(self, matches: Callable[[GroupPartition], bool]) -> None:
         """Drop the matching partitions this log wrote.
 
-        ★ A FORGET REACHES ONLY ITS OWN LOG'S PARTITIONS. Every strand writes a FORGET when a group or topic
-        goes, while the server replays the logs one strand after another, not in the order they were
-        written. A group deleted and then consumed again on strand 0 would otherwise lose its new position
-        to strand 1's older FORGET, replayed later, and start again from offset 0. Within a run one strand
-        owns each partition, and each run starts by writing every partition's state into its owner's log, so
-        every record about a partition still alive sits in the same log as any FORGET that should reach it.
+        ★ THE SERVER APPLIES A FORGET ONLY TO ITS OWN LOG'S PARTITIONS. Every strand writes a FORGET when a
+        group or topic goes. However, the server replays the logs one strand after another, not in the
+        order the strands wrote them. If we deleted a group and consumed it again on strand 0, the server
+        would otherwise replay strand 1's older FORGET later, drop the group's new position and start the
+        group again from offset 0. Within a run one strand owns each partition, and each run starts by
+        writing every partition's state into its owner's log. Any FORGET that should apply to a partition
+        still alive is therefore in the same log as that partition's records.
         """
         for key in [key for key in self.written_by_this_log if matches(key)]:
             self.partitions.pop(key, None)
             self.written_by_this_log.discard(key)
 
     def apply_complete(self, entry: JournalEntry) -> None:
-        """A COMPLETE commits its input as the live server did, and waits for its outputs to land."""
+        """Commit a COMPLETE's input as the live server did, and hold the entry until its outputs land."""
         key = (entry.channel, entry.group, entry.plan.partition)
         after = state_after(self.partitions.get(key, PartitionState()), entry.plan)
         if after is not None:
@@ -236,11 +238,11 @@ def recover(root: Path, seal: Sealer | None) -> RecoveredState:
 def _replay_log(directory: Path, seal: Sealer | None, recovered: RecoveredState) -> None:
     """Replay one state log into `recovered`.
 
-    ★ A LOG NONE OF WHOSE RECORDS OPENS STOPS THE SERVER. The partition log takes a record that does not
-    open for a damaged one and steps past it, which suits a topic. Under the wrong key, a state log would
-    then replay as empty. The server would start every group from offset 0 and delete the old logs as
-    replaced, so it raises an error and stops before it deletes anything. One damaged record among records
-    that open is lost, which the partition log reports as an error.
+    ★ THE SERVER STOPS WHEN NONE OF A LOG'S RECORDS OPENS. The partition log treats a record that does not
+    open as damaged and skips it, which is the behavior we want for a topic. Under the wrong key, the server
+    would then replay a state log as empty, start every group from offset 0 and delete the old logs as
+    replaced. It therefore raises an error and stops before it deletes anything. One damaged record among
+    records that open is lost, which the partition log reports as an error.
     """
     state_log = PartitionLog(directory, seal=seal)
     recovered.written_by_this_log = set()
@@ -258,7 +260,7 @@ def _read_legacy_group_files(root: Path, recovered: RecoveredState) -> None:
     """Take each group partition's state from the files a server before the state log kept.
 
     Read on the first start after the upgrade; the server removes them once the state they held is in the
-    new run's state logs, so every later start finds none.
+    new run's state logs, so every later start finds no such files.
     """
     if not root.is_dir():
         return

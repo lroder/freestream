@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from .interface.transport import EventStreamUnavailableError
-from .protocol import PREFIX_BYTES, Frame, read_prefix
+from .protocol import PREFIX_BYTES, TAKES_BATCHES, Frame, read_prefix
 from .record import STREAM_HEADER_PREFIX, Record
 from .registry import (
     PartitionNotHeldError,
@@ -52,6 +52,13 @@ from .registry import (
     TopicError,
     UnknownTopicError,
 )
+
+#: How many produce requests to one channel a client keeps in flight at once. When that many are out, the
+#: client holds a produce for its next request to the channel and sends every produce held by then in it.
+PRODUCE_REQUESTS_IN_FLIGHT = 4
+
+#: The most produces the client sends in one request.
+PRODUCE_BATCH_RECORDS = 500
 
 #: A refusal the server answered with, by the name it gave, raised here as the same exception.
 _REFUSALS: dict[str, type[TopicError]] = {
@@ -77,6 +84,22 @@ class Output:
     value: bytes
     key: str | None = None
     headers: dict[str, str] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class _QueuedProduce:
+    """A produce the client holds until it sends a request, with the caller that awaits its placement."""
+
+    key: str | None
+    headers: dict[str, str]
+    value: bytes
+    sequence: int
+    answered: asyncio.Future[tuple[int, int]]
+
+
+#: One handled record for `FreeStreamClient.complete_many`: its partition, where its group resumes, and
+#: what its handler produced.
+Step = tuple[int, int, list["Output"]]
 
 
 @dataclass(slots=True)
@@ -140,6 +163,8 @@ class FreeStreamClient:
                        "host": socket.gethostname()}
         #: The number the server gave this connection — what `set consumer <id>` takes.
         self.connection_id: int | None = None
+        #: Whether the server said in its HELLO answer that it takes batches; read again on each reconnect.
+        self._server_takes_batches = False
         self._connection: _Connection | None = None
         self._connecting = asyncio.Lock()
         self._ids = itertools.count(1)
@@ -150,6 +175,10 @@ class FreeStreamClient:
         #: reconnects, which is where a resend comes from. See `Topic.produce_once`.
         self._producer_id = uuid.uuid4().hex
         self._sequences = itertools.count()
+        #: channel -> produces waiting for a request, and how many requests to it are out now.
+        self._produce_queues: dict[str, list[_QueuedProduce]] = {}
+        self._produces_in_flight: dict[str, int] = {}
+        self._producing: set[asyncio.Task[None]] = set()
 
     async def hello(self) -> None:
         """Connect now and say who this client is, rather than at the first call. Raises if nobody answers."""
@@ -177,13 +206,56 @@ class FreeStreamClient:
                     f"a record for {channel} was produced after the record it belongs to was completed")
             handling.outputs.append(Output(channel, value, key, dict(headers or {})))
             return None
-        # The same header goes out on the one resend `_call` makes after a drop, sequence and all, so a
-        # server that wrote the first attempt answers the second with the same placement.
-        answer = await self._call(
-            {"op": "produce", "channel": channel, "key": key, "headers": headers or {},
-             "producer": self._producer_id, "sequence": next(self._sequences)},
-            body=value)
-        return answer.header["partition"], answer.header["offset"]
+        queued = _QueuedProduce(key, dict(headers or {}), value, next(self._sequences),
+                                asyncio.get_running_loop().create_future())
+        self._produce_queues.setdefault(channel, []).append(queued)
+        self._send_produces(channel)
+        return await queued.answered
+
+    def _send_produces(self, channel: str) -> None:
+        """Send what waits for `channel`, as long as fewer than PRODUCE_REQUESTS_IN_FLIGHT requests are out.
+
+        ★ THE CLIENT SENDS PRODUCES MADE AT ONCE TOGETHER (2026-12-08). The server spends most of a produce's
+        CPU on the request itself and little on the record. An API process that admitted many submissions
+        at once therefore cost the server a request for each of them. The client sends a produce at once
+        while few requests to its channel are out, so a lone produce goes out immediately. Beyond that, the
+        client holds the produces made in the meantime for its next request, in which it sends all of
+        them, as a Kafka producer fills a batch while its earlier batches are in flight.
+        """
+        queue = self._produce_queues.get(channel)
+        while queue and self._produces_in_flight.get(channel, 0) < PRODUCE_REQUESTS_IN_FLIGHT:
+            batch = queue[:PRODUCE_BATCH_RECORDS]
+            del queue[:PRODUCE_BATCH_RECORDS]
+            self._produces_in_flight[channel] = self._produces_in_flight.get(channel, 0) + 1
+            task = asyncio.get_running_loop().create_task(self._produce_batch(channel, batch))
+            self._producing.add(task)
+            task.add_done_callback(self._producing.discard)
+
+    async def _produce_batch(self, channel: str, batch: list[_QueuedProduce]) -> None:
+        # The same header goes out on the one resend `_call` makes after a drop, sequences and all, so a
+        # server that wrote the first attempt answers the second with the same placements.
+        try:
+            if len(batch) == 1 or not await self._takes_batches():
+                # ★ A SERVER FROM BEFORE BATCHES WOULD READ A BATCHED PRODUCE AS ONE RECORD holding every
+                # body, so the client sends such a server each produce as a request of its own.
+                await asyncio.gather(*(self._produce_one(channel, queued) for queued in batch))
+                return
+            answer = await self._call(
+                {"op": "produce", "channel": channel, "producer": self._producer_id,
+                 "records": [{"key": queued.key, "headers": queued.headers, "sequence": queued.sequence,
+                              "length": len(queued.value)} for queued in batch]},
+                body=b"".join(queued.value for queued in batch))
+            for queued, result in zip(batch, answer.header["results"], strict=True):
+                if "error" in result:
+                    _settle(queued.answered, _refusal(result))
+                else:
+                    _settle(queued.answered, (result["partition"], result["offset"]))
+        except Exception as failure:  # noqa: BLE001 — handed to each caller waiting on the batch
+            for queued in batch:
+                _settle(queued.answered, failure)
+        finally:
+            self._produces_in_flight[channel] -= 1
+            self._send_produces(channel)
 
     async def next(self, channel: str, group: str, *,
                    wait: bool = True) -> tuple[int, Record] | None:
@@ -213,6 +285,55 @@ class FreeStreamClient:
             attempts = await self.attempt(channel, group, partition, record.offset)
         return partition, record, attempts
 
+    async def _produce_one(self, channel: str, queued: _QueuedProduce) -> None:
+        try:
+            answer = await self._call(
+                {"op": "produce", "channel": channel, "key": queued.key, "headers": queued.headers,
+                 "producer": self._producer_id, "sequence": queued.sequence}, body=queued.value)
+        except Exception as failure:  # noqa: BLE001 — handed to the caller waiting on this produce
+            _settle(queued.answered, failure)
+            return
+        _settle(queued.answered, (answer.header["partition"], answer.header["offset"]))
+
+    async def _takes_batches(self) -> bool:
+        """Whether the server this client is connected to takes batches, connecting first if need be.
+
+        A client that cannot connect answers no, and the request it sends next reports the failure.
+        """
+        try:
+            await self._connected()
+        except (OSError, asyncio.IncompleteReadError):
+            return False
+        return self._server_takes_batches
+
+    async def take_many(self, channel: str, group: str, max_records: int, *,
+                        wait: bool = True) -> list[tuple[int, Record, int]]:
+        """Up to `max_records` of this consumer's next records, each with its start counted, in one request.
+
+        Each comes as (partition, record, starts so far). The server answers as soon as it has one record,
+        with as many as it can hand at once, so a batch is never held back to fill it. It hands a record
+        that a member started before on its own (`ConsumerGroup._cut_the_batch`).
+        A consumer commits them by passing them to `complete_many` in the order given. With `wait=False`
+        and nothing waiting, the answer is empty.
+        """
+        if not await self._takes_batches():
+            taken_one = await self.take(channel, group, wait=wait)
+            return [] if taken_one is None else [taken_one]
+        answer = await self._call({"op": "next", "channel": channel, "group": group, "wait": wait,
+                                   "count_start": True, "max_records": max_records})
+        if answer.header.get("empty"):
+            return []
+        taken: list[tuple[int, Record, int]] = []
+        at = 0
+        for described in answer.header["records"]:
+            record = _as_handed(answer.body[at:at + described["length"]])
+            at += described["length"]
+            attempts = described.get("attempt")
+            if attempts is None:
+                attempts = await self.attempt(channel, group, described["partition"], record.offset)
+            taken.append((described["partition"], record, attempts))
+        return taken
+
     async def _next(self, channel: str, group: str, *, wait: bool,
                     count_start: bool) -> tuple[int, Record, int | None] | None:
         request: dict[str, Any] = {"op": "next", "channel": channel, "group": group, "wait": wait}
@@ -221,15 +342,8 @@ class FreeStreamClient:
         answer = await self._call(request)
         if answer.header.get("empty"):
             return None
-        record, _end = Record.unframed(answer.body)
-        # The stream's own headers (`Topic.produce_once`) are how the server recognizes a resend; they
-        # say nothing about the record, so a handler never sees them.
-        own = [name for name in record.headers if name.startswith(STREAM_HEADER_PREFIX)]
-        if own:
-            record = replace(record, headers={name: value for name, value in record.headers.items()
-                                              if name not in own})
         attempts: int | None = answer.header.get("attempt")
-        return answer.header["partition"], record, attempts
+        return answer.header["partition"], _as_handed(answer.body), attempts
 
     async def subscribe(self, channel: str, group: str) -> AsyncIterator[tuple[int, Record]]:
         """Every record this consumer is given, for as long as it keeps asking. Idle costs nothing.
@@ -272,14 +386,47 @@ class FreeStreamClient:
             _HANDLING.reset(token)
 
     async def complete(self, channel: str, group: str, partition: int, next_offset: int,
-                       outputs: list[Output]) -> None:
-        """Append a handler's outputs and commit its record, as one step on the server or not at all."""
-        await self._call(
+                       outputs: list[Output]) -> list[list[int]]:
+        """Append a handler's outputs and commit its record, as one step on the server or not at all.
+
+        Returns each output's (partition, offset).
+        """
+        answer = await self._call(
             {"op": "complete", "channel": channel, "group": group, "partition": partition,
              "next_offset": next_offset,
              "outputs": [{"channel": output.channel, "key": output.key, "headers": output.headers,
                           "length": len(output.value)} for output in outputs]},
             body=b"".join(output.value for output in outputs))
+        placements: list[list[int]] = answer.header.get("placements") or []
+        return placements
+
+    async def complete_many(self, channel: str, group: str,
+                            steps: list[Step]) -> list[list[list[int]] | TopicError]:
+        """Complete several handled records in one request, each with its outputs, as `complete` does.
+
+        The caller lists the steps on one partition in the order their records were handed. For each step
+        the server answers with its outputs' placements, or with the refusal it gave that step. The server
+        completes all the steps on one strand's partitions or refuses them all, so when it refuses, it
+        answers every one of those steps with the refusal.
+        """
+        if not await self._takes_batches():
+            return [await self._complete_one(channel, group, step) for step in steps]
+        answer = await self._call(
+            {"op": "complete", "channel": channel, "group": group,
+             "steps": [{"partition": partition, "next_offset": next_offset,
+                        "outputs": [{"channel": output.channel, "key": output.key, "headers": output.headers,
+                                     "length": len(output.value)} for output in outputs]}
+                       for partition, next_offset, outputs in steps]},
+            body=b"".join(output.value for _partition, _next_offset, outputs in steps for output in outputs))
+        return [_refusal(result) if "error" in result else result["placements"]
+                for result in answer.header["results"]]
+
+    async def _complete_one(self, channel: str, group: str, step: Step) -> list[list[int]] | TopicError:
+        partition, next_offset, outputs = step
+        try:
+            return await self.complete(channel, group, partition, next_offset, outputs)
+        except TopicError as refused:
+            return refused
 
     async def close_key(self, channel: str, group: str, key: str) -> None:
         """Tell the server this consumer has finished with a key — on a keyed channel, a document done.
@@ -305,8 +452,7 @@ class FreeStreamClient:
     async def _call(self, header: dict[str, Any], *, body: bytes = b"") -> Frame:
         answer = await self._call_once_more_on_a_drop(header, body)
         if "error" in answer.header:
-            refusal = _REFUSALS.get(answer.header.get("kind", ""), TopicError)
-            raise refusal(answer.header["error"])
+            raise _refusal(answer.header)
         return answer
 
     async def _call_once_more_on_a_drop(self, header: dict[str, Any], body: bytes) -> Frame:
@@ -347,6 +493,7 @@ class FreeStreamClient:
                 self._connection = connection
                 answer = await self._request(connection, self._hello, b"")
                 self.connection_id = answer.header["connection"]
+                self._server_takes_batches = bool(answer.header.get(TAKES_BATCHES))
             return self._connection
 
     async def _drop(self) -> None:
@@ -363,3 +510,32 @@ class FreeStreamClient:
             # Already gone is exactly what we were trying to achieve.
             with contextlib.suppress(OSError, asyncio.IncompleteReadError):
                 await connection.writer.wait_closed()
+
+
+def _refusal(answered: dict[str, Any]) -> TopicError:
+    """The exception for a refusal the server answered with, by the name it gave."""
+    return _REFUSALS.get(answered.get("kind", ""), TopicError)(answered["error"])
+
+
+def _as_handed(framed: bytes) -> Record:
+    """A record as the server framed it, without the stream's own headers.
+
+    Those headers (`Topic.produce_once`) are how the server recognizes a resend. They say nothing about
+    the record, so a handler never sees them.
+    """
+    record, _end = Record.unframed(framed)
+    own = [name for name in record.headers if name.startswith(STREAM_HEADER_PREFIX)]
+    if own:
+        record = replace(record, headers={name: value for name, value in record.headers.items()
+                                          if name not in own})
+    return record
+
+
+def _settle(answered: asyncio.Future[tuple[int, int]], outcome: tuple[int, int] | BaseException) -> None:
+    """Give a waiting produce its placement or its failure, unless its caller stopped waiting."""
+    if answered.done():
+        return
+    if isinstance(outcome, BaseException):
+        answered.set_exception(outcome)
+    else:
+        answered.set_result(outcome)

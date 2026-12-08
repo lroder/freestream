@@ -88,7 +88,7 @@ class FreeStreamTransport(EventStreamTransport):
 
     def register(self, channel: Channel, *, group: str, handler: Handler,
                  on_exhausted: Exhausted | None = None, max_attempts: int = DEFAULT_MAX_ATTEMPTS,
-                 delayed_retry: bool = False) -> None:
+                 delayed_retry: bool = False, batch_size: int = 1) -> None:
         """Run `handler` on the channel's records; with `delayed_retry`, on its retry topic's as well.
 
         The retry topic is read by a registration of its own, in the same group, on this connection: the
@@ -96,12 +96,13 @@ class FreeStreamTransport(EventStreamTransport):
         """
         self._registrations.append(Registration(
             channel=channel, group=group, handler=handler, on_exhausted=on_exhausted,
-            max_attempts=max_attempts, delayed_retry=delayed_retry))
+            max_attempts=max_attempts, delayed_retry=delayed_retry, batch_size=batch_size))
         if delayed_retry:
             retries = Channel(retry_channel(channel.name), Delivery.COMPETING, partitions=channel.partitions)
             self._registrations.append(Registration(
                 channel=retries, group=group, handler=handler, on_exhausted=on_exhausted,
-                max_attempts=max_attempts, delayed_retry=True, retries_of=channel.name))
+                max_attempts=max_attempts, delayed_retry=True, retries_of=channel.name,
+                batch_size=batch_size))
 
     async def run(self, *, stop: asyncio.Event | None = None) -> None:
         await run_consumers(self.client, self._registrations, stop=stop)

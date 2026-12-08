@@ -288,8 +288,9 @@ async def test_a_record_offered_to_a_waiting_take_arrives_with_its_start_counted
 async def test_take_counts_the_start_itself_when_the_server_answers_without_a_count(server, monkeypatch):
     """A server from before the count moved into the NEXT answers without one, and the client counts the
     start with an ATTEMPT of its own."""
-    async def uncounted(self, member, owner, partition, record):
-        return self._delivery(partition, record)
+    async def uncounted(self, member, owner, taken):
+        partition, record = taken[0]
+        return strand_module.Frame(header={"partition": partition}, body=record.framed(record.offset))
     monkeypatch.setattr(strand_module.Strand, "_counted_delivery", uncounted)
     client = FreeStreamClient(server)
     try:

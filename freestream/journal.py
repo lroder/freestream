@@ -6,10 +6,10 @@ the input, and those are several writes to several files. A server killed betwee
 some outputs written and the input not committed: the input is handed out again, the handler runs
 again, and its outputs go out a second time, which is the duplicate COMPLETE exists to prevent.
 
-So the server appends the whole COMPLETE to its strand's state log first (`state_log.py`), and that append is
-the point at which it happened. Then it applies the entry and appends a record that it is done. A server that
-starts and finds an entry not done applies it again, and the second application changes nothing the first one
-made:
+The server therefore appends the whole COMPLETE to its strand's state log first (`state_log.py`). That append
+is the moment the COMPLETE happened. The server then applies the entry and appends a record that the entry is
+done. A server that starts and finds an entry not done applies it again, and we wrote the second application
+so that it changes nothing the first one made:
 
   · each output is appended with `Topic.produce_once` under the producer id `complete.<entry id>` and
     its position in the entry as the sequence, so an output the first application already wrote is

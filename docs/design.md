@@ -50,13 +50,16 @@ the socket file, and has no port to collide with anything else. The protocol has
 our pipeline stages and the console need; Kafka's has dozens, because it serves a far wider range of clients.
 
     PRODUCE  channel, key, headers, producer, sequence + body  ->  partition, offset (a resend: the same)
-    NEXT     channel, group, wait, count_start  ->  one record and its partition, WHEN there is one,
-                                                    and its count of starts when count_start is set
+             or channel, producer, records + bodies       ->  each record's placement or refusal
+    NEXT     channel, group, wait, count_start, max_records  ->  records and their partitions, WHEN there
+                                                    is one, with each one's count of starts when
+                                                    count_start is set; one record without max_records
     COMMIT   channel, group, partition, next_offset   (refused past what was handed, or backward)
     COMPLETE channel, group, partition, next_offset, outputs + bodies  ->  their placements (all or none)
+             or channel, group, steps + bodies           ->  each step's placements or refusal
     ATTEMPT  channel, group, partition, offset, token ->  how many distinct starts it has had (for a
                                                     client whose NEXT did not count the start)
-    HELLO    role, name, pid, host              ->  this connection's number
+    HELLO    role, name, pid, host              ->  this connection's number, and whether it takes batches
     CLOSE    channel, group, key                    a consumer has finished with a key
     MEMBERS  channel, group                     ->  how many READY members the group has
 
@@ -167,31 +170,78 @@ with bytes missing, is a torn write, and the server cuts off only that.
 
 ## Group state in an appended log
 
-Until December 2026, a consumed record changed four files. The server wrote its COMPLETE to a journal file of
-its own, rewrote the group's offset file by rename, wrote and then removed a file of start counts, and deleted
-the journal file at the end. Each of those changed a directory, so each flush also synced directories. When I
-profiled the server under consumer load on the development box, a consumed record on a 32-partition channel
-cost it about 0.83 ms of CPU, a quarter of it in that filesystem work.
+Until December 2026, the server changed four files for each consumed record. It wrote the COMPLETE to a
+journal file of its own, rewrote the group's offset file by rename, wrote and then removed a file of start
+counts, and deleted the journal file at the end. Each of those changed a directory, so each flush also synced
+directories. When I profiled the server under consumer load on the development box, it spent about 0.83 ms of
+CPU on each record consumed from a 32-partition channel, a quarter of it in that filesystem work.
 
 Kafka keeps its consumer groups' state as records appended to a log of its own, `__consumer_offsets`, and
 reads that log back when a broker starts. We do the same (`freestream/state_log.py`). Each strand appends to a
 state log of its own: a group partition's whole state (position, acked set and start counts) on each commit
 and each start, each COMPLETE with its outputs, and a record once a COMPLETE's outputs have all landed. The
-strand keeps the same state in memory and reads it from there. The server reads the logs only as it starts:
-it replays every log from the run before, lands any COMPLETE whose outputs had not all landed, and writes the
+strand keeps the same state in memory and reads it from there. The server reads the logs only as it starts.
+It replays every log from the run before, lands any COMPLETE whose outputs had not all landed, and writes the
 state it found as the first records of each strand's new log. It deletes the old logs only once the new ones
-are on the disk. A strand compacts its log the same way whenever the log rolls a 16 MB segment.
+are on the disk. A strand also compacts its log, by writing the same snapshot, whenever the log rolls a 16 MB
+segment.
 
-A state log that holds records, none of which opens under the server's key, stops the server from starting.
-The partition log takes a record that will not open for a damaged one and steps past it, which suits a topic.
-Under the wrong key, a state log would then replay as empty. The server would start every group from offset 0
+When none of a state log's records opens under the server's key, the server stops instead of starting. The
+partition log treats a record that will not open as damaged and skips it, which is the behavior we want for a
+topic. Under the wrong key, the server would then replay a state log as empty, start every group from offset 0
 and delete the logs that held its real state.
 
-After the change, a consumed record on the same channel cost the server about 0.69 ms of CPU, with its kernel
-time halved. Eight consumers completed about 770 records a second where they had completed about 690. Each
-record still waits on two flushes in turn, one for its start count before the server hands it over and one
-for its COMPLETE. When I let the server answer before the start count's flush, the figure rose only to about
-900. A server killed in that window would lose the count, so the server still waits for the flush.
+After the change, the server spent about 0.69 ms of CPU on each record consumed from the same channel, with
+its kernel time halved. Eight consumers completed about 770 records a second where they had completed about
+690. The server still waits on two flushes in turn for each record, one for its start count before it hands
+the record over and one for its COMPLETE. When I let the server answer before the start count's flush, the
+rate rose only to about 900 records a second. A server killed in that window would lose the count, so the
+server still waits for the flush.
+
+## Batches
+
+After the state log, the server still spent about 0.7 ms of CPU on each consumed record. Most of that CPU went
+to the two requests a consumer made for each record, a NEXT and a COMPLETE, and little went to the record
+itself. Kafka's consumers fetch many records in one request and commit them together. Its producers also send
+many records in one request, so I added the same batches to the protocol on 2026-12-08:
+
+- A consumer may ask for up to `max_records` records in one NEXT (at most 1000). The server answers as soon
+  as it has one record, with as many as it can hand over. It counts the starts of the whole batch behind one
+  flush.
+- A consumer may send several steps in one COMPLETE, each a record's commit and its outputs. The server plans
+  every step before it writes any. It then appends the steps on one partition to the state log as one entry.
+- A client may send several records in one PRODUCE. The client sends a produce at once while fewer than four
+  requests to its channel are out. It holds any produce made beyond that for its next request to the channel,
+  in which it sends all of them, so a lone produce goes out immediately.
+- A consumer registers a `batch_size` and runs the batch's handlers one record at a time. It then completes
+  the records whose handlers returned, in one request. When a handler fails, the consumer skips the rest of
+  that partition's records in the batch, since a group's place in a partition moves only past records done in
+  order.
+
+The server counts a batch's starts before any handler runs. A consumer that crashes on one record of ten has
+therefore been charged a start for nine records it may never have run, so three such crashes would
+dead-letter all ten. For that reason the server hands out a record that a member has started before on its
+own. After one crash, the server hands out each record of the batch alone, so the record that crashes its
+consumer reaches the limit on its own.
+
+A server from before batches would read a batched PRODUCE as one record holding every body. The server
+therefore says in its HELLO answer that it takes batches. A client sends one record per request to a server
+that does not say so. We can then upgrade a host's programs and its server in either order.
+
+On the development box, with 1 KB records on a 32-partition channel and one consumer:
+
+| | Server CPU per record | Records a second |
+|---|---|---|
+| Consume, one at a time | 0.72 ms | 762 |
+| Consume, batches of 10 | 0.09 ms | 6,361 |
+| Consume, batches of 50 | 0.033 ms | 19,046 |
+| 32 produces at once, a request each | 0.187 ms | 9,599 |
+| 32 produces at once, sent together | 0.100 ms | 16,932 |
+
+The server still waits on two flushes in turn for each batch, as it does for a single record, so a batch of
+fifty shares one pair of flushes. We gain nothing by batching a slow handler's records, since the server's
+cost is already small beside the handler's. A consumer that takes a batch also keeps those records from the
+other members of its group, so we leave a page read at a batch size of one.
 
 ## Consumers await their next record
 
