@@ -110,9 +110,11 @@ class Consumer:
 
     async def run(self) -> None:
         """Handle records for as long as the process runs. Idle, it asks the server for nothing."""
-        channel = self._registration.channel
-        async for partition, record in self._client.subscribe(channel.name, self._registration.group):
-            await self.handle(partition, record)
+        channel, group = self._registration.channel.name, self._registration.group
+        while True:
+            taken = await self._client.take(channel, group)
+            if taken is not None:
+                await self.handle(*taken)
 
     async def drain(self) -> int:
         """Handle what is waiting NOW, without waiting for more, and say how many were handled.
@@ -123,14 +125,17 @@ class Consumer:
         """
         channel = self._registration.channel
         handled = 0
-        while taken := await self._client.next(channel.name, self._registration.group, wait=False):
+        while taken := await self._client.take(channel.name, self._registration.group, wait=False):
             if not await self.handle(*taken):
                 break
             handled += 1
         return handled
 
-    async def handle(self, partition: int, record: Record) -> bool:
+    async def handle(self, partition: int, record: Record, started: int | None = None) -> bool:
         """Run one record, and complete it unless its handler failed. Says whether it was completed.
+
+        `started` is how many starts the server had counted when it handed the record over, this one
+        included (`FreeStreamClient.take`); without it, the start is counted here with an ATTEMPT.
 
         A handler that raises leaves the record uncommitted, so it is the next one this consumer is
         handed — rather than skipped, because a stage that silently drops what it cannot process is a
@@ -146,8 +151,9 @@ class Consumer:
         registration = self._registration
         channel, group = registration.channel.name, registration.group
         try:
-            attempts = _earlier_starts(record) + await self._client.attempt(
-                channel, group, partition, record.offset)
+            if started is None:
+                started = await self._client.attempt(channel, group, partition, record.offset)
+            attempts = _earlier_starts(record) + started
             if attempts > registration.max_attempts:
                 await self._give_up_on(partition, record, attempts - 1)
                 return True

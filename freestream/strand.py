@@ -9,7 +9,8 @@ now a set of strands, each a thread with its own loop, the design Redpanda runs 
     counts, the file lock that says which consumer holds it, and the consumers waiting on it;
   · every client connection is homed on one strand, which reads its requests and writes its answers;
   · a strand reaches another only by message — it runs a function on the other strand's loop and awaits
-    the result (`ask`), or hands it one to run (`tell`). No lock is shared between strands.
+    the result (`ask`), or hands it one to run (`tell`). No lock is shared between strands. The one
+    exception is `oldest_unread`, below, which other strands read and only its own strand writes.
 
 So inside a strand nothing interleaves, exactly as inside the one loop it replaced, and the consumer-group
 logic that was correct because of that runs unchanged over each strand's partitions: one ConsumerGroup
@@ -20,6 +21,15 @@ waits on every strand at once, and two strands can find a record for it at the s
 its record to the consumer's home strand; the home accepts the first, while the NEXT is still held, and
 declines the rest. A declined record stays where it was: handed to that strand's sub-member, uncommitted,
 in a partition the consumer now holds, so the consumer's next NEXT asks that strand first and receives it.
+
+★ EACH STRAND PUBLISHES WHEN ITS OLDEST UNREAD RECORD WAS WRITTEN, PER GROUP (2026-12-08). A NEXT on a
+competing channel goes first to the strand holding the oldest waiting record. It used to ask every strand on
+every NEXT, and each strand opened a segment file per partition to read one header; on a 32-partition channel
+that was 32 file opens and three handoffs between threads for each record, about 0.3 ms of CPU on the dev box.
+Each strand now keeps the answer current in `oldest_unread`: it works it out again when a record in one of its
+partitions becomes readable and when a group commits there, from stamps and positions held in memory. The home
+strand reads the other strands' dictionaries without a message. A value it reads a moment late changes only
+the order it asks the strands in, never whether a record is delivered, since every strand is still polled.
 """
 from __future__ import annotations
 
@@ -38,7 +48,13 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .consumer_group import ConsumerGroup, GroupPositions, MemberState, committed_by_every_group
+from .consumer_group import (
+    ConsumerGroup,
+    GroupPositions,
+    MemberState,
+    committed_by_every_group,
+    oldest_waiting_ns,
+)
 from .durability import Durability
 from .journal import JournalEntry, JournalOutput, write_entry
 from .protocol import PREFIX_BYTES, Frame, ProtocolError, read_prefix
@@ -77,6 +93,10 @@ OUTBOUND_CHECK_SECONDS = 5
 #: prefix has no limit, because a consumer between records is idle by design; the rest does, because a
 #: client that announces a body and stalls holds a connection and a partly read buffer for good.
 FRAME_BODY_SECONDS = 30
+
+#: What `_next` reads from a strand that has not yet published a group's oldest unread record. No record's
+#: stamp is negative, so the value cannot be mistaken for one.
+_NOT_PUBLISHED = -1
 
 #: How long a strand waits before applying a journal entry again whose outputs did not land, and the
 #: longest it waits between attempts after that.
@@ -136,6 +156,17 @@ class Strand:
         self._waiting: set[Member] = set()
         #: Each group's place in each of this strand's partitions.
         self._positions = GroupPositions()
+        #: (channel, group) -> when the oldest record the group has not read in this strand's partitions was
+        #: written, or None when it has read them all; only for a group some NEXT has asked about here.
+        #: Written only on this strand's loop and read by every strand's `_next` without a message: a
+        #: dictionary's get and set are each atomic on the free-threaded interpreter, and each value is an
+        #: integer or None, replaced whole.
+        self.oldest_unread: dict[tuple[str, str], int | None] = {}
+        #: (channel, group) -> the group's directory, made once, since a NEXT and a commit both need it.
+        self._group_homes: dict[tuple[str, str], Path] = {}
+        #: channel -> the groups `oldest_unread` holds a value for, so a record that lands looks only at its
+        #: own channel's groups, however many channels the server carries.
+        self._published_groups: dict[str, set[str]] = {}
         #: (channel, partition) -> when retention last looked at it.
         self._retained_at: dict[tuple[str, int], float] = {}
         #: retry channel -> when its waiters are next woken, and the timer that will wake them: the earliest
@@ -148,6 +179,8 @@ class Strand:
         self._members: set[Member] = set()
         #: member -> the id of its NEXT, while it is held.
         self._pending: dict[Member, Any] = {}
+        #: Members whose held NEXT asked the server to count the start of the record it is handed.
+        self._counting_starts: set[Member] = set()
         #: member -> the strands where it holds a partition, asked first by its next NEXT.
         self._holding: dict[Member, set[int]] = {}
         #: connection -> when an answer written to it without waiting first left bytes unsent.
@@ -279,6 +312,10 @@ class Strand:
         return offset
 
     def _offer_flushed_record(self, channel: str, partition: int) -> None:
+        # A new record changes a group's oldest unread one only when the group had nothing waiting here.
+        for group in self._published_groups.get(channel, ()):
+            if self.oldest_unread.get((channel, group)) is None:
+                self._publish_oldest_unread(channel, group)
         self._offer_new_record(channel, partition)
         self._server.notice_a_change()
 
@@ -305,9 +342,26 @@ class Strand:
         return None, bool(membership.owned)
 
     def oldest_waiting(self, channel: str, group: str) -> int | None:
-        """When the oldest record a group has not read in this strand's partitions was written."""
-        return ConsumerGroup(self._topic(channel), group, self._server.root / channel,
-                             positions=self._positions).oldest_waiting_ns()
+        """When the oldest record a group has not read in this strand's partitions was written.
+
+        Asked by a home strand the first time it meets the group here; from then on this strand keeps
+        the answer current in `oldest_unread`.
+        """
+        return self._publish_oldest_unread(channel, group)
+
+    def _publish_oldest_unread(self, channel: str, group: str) -> int | None:
+        key = (channel, group)
+        home = self._group_homes.get(key)
+        if home is None:
+            home = self._group_homes[key] = self._server.root / channel / "groups" / group
+        stamp = oldest_waiting_ns(self._topic(channel), home, self._positions)
+        self.oldest_unread[key] = stamp
+        self._published_groups.setdefault(channel, set()).add(group)
+        return stamp
+
+    def _group_committed(self, channel: str, group: str) -> None:
+        if (channel, group) in self.oldest_unread:
+            self._publish_oldest_unread(channel, group)
 
     def let_go(self, member: Member) -> None:
         """A competing consumer took its record elsewhere: hand back whatever it holds here.
@@ -328,7 +382,8 @@ class Strand:
     async def commit(self, member: Member, partition: int, next_offset: int) -> None:
         """Record where a group resumes, on the disk before the consumer is told."""
         self._held_membership(member, partition).commit(partition, next_offset)
-        _connection, channel, _group = member
+        _connection, channel, group = member
+        self._group_committed(channel, group)
         self._retain(channel, partition)
         await self.durability.barrier()
 
@@ -355,6 +410,7 @@ class Strand:
         path = write_entry(self._server.root, entry, self._server.seal)
         await self.durability.barrier()                   # the entry is on the disk before anything it does
         membership.apply(plan)
+        self._group_committed(channel, group)
         self._retain(channel, partition)
         try:
             placements = await self._server.append_outputs(self, entry)
@@ -436,6 +492,9 @@ class Strand:
         The topic is no longer defined by now, so its width comes from the caller.
         """
         self._topics.pop(name, None)
+        for group in self._published_groups.pop(name, set()):
+            self.oldest_unread.pop((name, group), None)
+            self._group_homes.pop((name, group), None)
         for partition in self._server.partitions_of(self.number, name, partitions):
             shutil.rmtree(self._server.root / name / f"{partition:04d}", ignore_errors=True)
         for group_home in (self._server.root / name / "groups").glob("*"):
@@ -445,6 +504,9 @@ class Strand:
         """Delete a retired group's files for this strand's partitions, and forget its positions here."""
         home = self._server.root / channel / "groups" / group
         self._positions.forget(home)
+        self.oldest_unread.pop((channel, group), None)
+        self._group_homes.pop((channel, group), None)
+        self._published_groups.get(channel, set()).discard(group)
         for partition in self._server.partitions_of(self.number, channel, partitions):
             for path in home.glob(f"{partition:04d}.*"):
                 path.unlink(missing_ok=True)
@@ -647,6 +709,7 @@ class Strand:
         for member in [held for held in self._members if held[0] == connection]:
             self._members.discard(member)
             self._pending.pop(member, None)
+            self._counting_starts.discard(member)
             self._holding.pop(member, None)
             self._server.count_member(member, -1)
         self._connections.pop(connection, None)
@@ -753,6 +816,10 @@ class Strand:
             self._server.count_member(member, +1)
         wait = bool(request.header.get("wait", True))
         self._pending[member] = request.header.get("id")
+        if request.header.get("count_start"):
+            self._counting_starts.add(member)
+        else:
+            self._counting_starts.discard(member)
         holding = self._holding.setdefault(member, set())
         strands = self._server.strands
         competing = not self._server.registry.get(channel).keeps_its_partitions
@@ -762,11 +829,7 @@ class Strand:
             # strand it last read from stayed there, a strand with one reader fewer fell behind, and every
             # fourth page of a 286-page return was read late, holding back each form it belonged to
             # (2026-09-28). The strand holding the oldest waiting record is asked first.
-            waiting = await asyncio.gather(
-                *(self.ask(strand, strand.oldest_waiting, channel, group) for strand in strands))
-            order = [strand for _stamp, _number, strand in sorted(
-                (stamp if stamp is not None else sys.maxsize, strand.number, strand)
-                for stamp, strand in zip(waiting, strands, strict=True))]
+            order = await self._strands_oldest_first(channel, group, strands)
         else:
             others = [strand for strand in strands if strand.number not in holding]
             start = connection % len(others) if others else 0
@@ -785,13 +848,29 @@ class Strand:
                         if other is not strand:
                             self.tell(other, other.let_go, member)
                     holding.intersection_update({strand.number})
-                return self._delivery(*taken)
+                return await self._counted_delivery(member, strand, *taken)
         if member not in self._pending:
             return None
         if not wait:
             del self._pending[member]
             return Frame(header={"empty": True})
         return None
+
+    async def _strands_oldest_first(self, channel: str, group: str, strands: list[Strand]) -> list[Strand]:
+        """The strands in the order a competing NEXT asks them: the one holding the oldest record first."""
+        # Each strand publishes its answer (`oldest_unread`); one that has not met the group yet is asked.
+        key = (channel, group)
+        waiting = [strand.oldest_unread.get(key, _NOT_PUBLISHED) for strand in strands]
+        unpublished = [index for index, stamp in enumerate(waiting) if stamp == _NOT_PUBLISHED]
+        if unpublished:
+            answers = await asyncio.gather(
+                *(self.ask(strands[index], strands[index].oldest_waiting, channel, group)
+                  for index in unpublished))
+            for index, answer in zip(unpublished, answers, strict=True):
+                waiting[index] = answer
+        return [strand for _stamp, _number, strand in sorted(
+            (stamp if stamp is not None else sys.maxsize, strand.number, strand)
+            for stamp, strand in zip(waiting, strands, strict=True))]
 
     def accept_offer(self, member: Member, strand_number: int, partition: int, record: Record) -> None:
         """A strand found a record for a waiting consumer: answer its held NEXT, or decline.
@@ -803,10 +882,38 @@ class Strand:
         self._holding.setdefault(member, set()).add(strand_number)
         if member not in self._pending:
             return
-        answer = self._delivery(partition, record)
-        answer.header["re"] = self._pending.pop(member)
+        request_id = self._pending.pop(member)
         self._drop_waiters(member, except_strand=strand_number)
-        self._send(member[0], answer)
+        owner = self._server.strands[strand_number]
+
+        async def answer() -> Frame:
+            delivery = await self._counted_delivery(member, owner, partition, record)
+            delivery.header["re"] = request_id
+            return delivery
+        self._keep_answering(member[0], answer())
+
+    async def _counted_delivery(self, member: Member, owner: Strand, partition: int,
+                                record: Record) -> Frame:
+        """A NEXT's answer, with the record's start counted by the strand that owns it, when asked.
+
+        ★ THE SERVER COUNTS A START WHEN IT HANDS THE RECORD OVER (2026-12-08). A consumer used to make a
+        separate ATTEMPT request before its handler ran, a round trip per record that cost the server about
+        0.36 ms of CPU on the dev box. A consumer that sends `count_start` with its NEXT is told the count in
+        the answer, which goes out only once the count is on the disk, so a record that crashes its
+        consumer is still counted. The difference is a NEXT whose answer is lost: the record was never
+        started, and it is still counted once, which can only bring its dead letter one start sooner.
+        """
+        answer = self._delivery(partition, record)
+        if member in self._counting_starts:
+            try:
+                answer.header["attempt"] = await self.ask(owner, owner.attempt, member, partition,
+                                                          record.offset, None)
+            except (PartitionNotHeldError, RequestRefusedError):
+                # The consumer let the partition go before the count landed. It is handed the record
+                # uncounted, and its client counts the start with an ATTEMPT of its own, as before.
+                log.info("%s partition %d offset %d: the start was not counted on delivery", member[1],
+                         partition, record.offset)
+        return answer
 
     def _drop_waiters(self, member: Member, *, except_strand: int) -> None:
         for strand in self._server.strands:

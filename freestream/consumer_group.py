@@ -114,13 +114,20 @@ class GroupPositions:
         #: (group home, partition) -> offsets past the position the group has committed; absent for every
         #: partition no DRAINING member has skipped records in.
         self.acked: dict[tuple[Path, int], set[int]] = {}
+        #: (group home, partition) -> the starts counted for each record not yet committed, by offset: the
+        #: `.attempts` file as last written. A start and a commit read it on every record, so we read the
+        #: file once, write it on each change and keep this copy for them to read (2026-12-08).
+        self.starts: dict[tuple[Path, int], dict[str, list[str]]] = {}
+        #: The group directories a commit has already made sure exist, so the next commit to one does not
+        #: ask the filesystem for it again.
+        self.homes_made: set[Path] = set()
 
     def forget(self, home: Path) -> None:
         """Drop a deleted group's positions, so a group made again under the same name starts at zero."""
-        for key in [key for key in self.positions if key[0] == home]:
-            del self.positions[key]
-        for key in [key for key in self.acked if key[0] == home]:
-            del self.acked[key]
+        for table in (self.positions, self.acked, self.starts):
+            for key in [key for key in table if key[0] == home]:
+                del table[key]
+        self.homes_made.discard(home)
 
 
 #: The table for code that runs on one thread: tools, tests, and the journal replay before strands start.
@@ -153,6 +160,17 @@ def _position(home: Path, partition: int, positions: GroupPositions) -> int:
     return positions.positions[(home, partition)]
 
 
+def oldest_waiting_ns(topic: Topic, home: Path, positions: GroupPositions) -> int | None:
+    """When the oldest record a group has not read, in one opening's partitions, was written.
+
+    None when nothing is waiting. It needs no member, so a strand can answer it for a group without
+    opening a membership. It reads the group's positions and each log's stamps, both kept in memory.
+    """
+    stamps = [topic.log(partition).timestamp_at(_position(home, partition, positions))
+              for partition in topic.owned_partitions]
+    return min((stamp for stamp in stamps if stamp is not None), default=None)
+
+
 def _acked(home: Path, partition: int, positions: GroupPositions) -> set[int]:
     """The group's acked-ahead offsets for a partition.
 
@@ -177,14 +195,17 @@ def write_commit(home: Path, plan: CommitPlan, positions: GroupPositions = SHARE
     what a crash between them leaves: this way, offsets below the new position still in the old set,
     which `_acked` drops on reading. The other order could lose an acknowledgment.
     """
-    home.mkdir(parents=True, exist_ok=True)
+    if home not in positions.homes_made:
+        home.mkdir(parents=True, exist_ok=True)
+        positions.homes_made.add(home)
     partition = plan.partition
     if plan.position < _position(home, partition, positions):
         return
     # ★ ACKNOWLEDGMENTS ARE ONLY EVER ADDED. A plan replayed from the journal after later commits have
     # landed carries an older set, and writing it as it stands would hand those later records out again;
     # merged with what is already acknowledged, it cannot take one away.
-    acked = {offset for offset in _acked(home, partition, positions) | plan.acked if offset >= plan.position}
+    acked_before = _acked(home, partition, positions)
+    acked = {offset for offset in acked_before | plan.acked if offset >= plan.position}
     position = plan.position
     while position in acked:
         acked.discard(position)
@@ -201,24 +222,29 @@ def write_commit(home: Path, plan: CommitPlan, positions: GroupPositions = SHARE
         staged.write_text(json.dumps(sorted(acked)))
         staged.rename(acked_path)
         mark_written(acked_path, directory_changed=True)
-    else:
+    elif acked_before:
+        # A set that was empty already has no file to remove: one whose offsets the position has passed
+        # is dropped on reading (`_acked`), so it is left where it is.
         acked_path.unlink(missing_ok=True)
     # A committed record is finished with, and so is its count of starts.
-    starts = _read_starts(home, partition)
+    starts = _read_starts(home, partition, positions)
     kept = {offset: tokens for offset, tokens in starts.items()
             if int(offset) >= position and int(offset) not in acked}
     if kept != starts:
-        _write_starts(home, partition, kept)
+        _write_starts(home, partition, kept, positions)
 
 
-def _read_starts(home: Path, partition: int) -> dict[str, list[str]]:
+def _read_starts(home: Path, partition: int, positions: GroupPositions) -> dict[str, list[str]]:
+    if (home, partition) not in positions.starts:
+        path = home / f"{partition:04d}.attempts"
+        positions.starts[(home, partition)] = json.loads(path.read_text()) if path.exists() else {}
+    return positions.starts[(home, partition)]
+
+
+def _write_starts(home: Path, partition: int, starts: dict[str, list[str]],
+                  positions: GroupPositions) -> None:
     path = home / f"{partition:04d}.attempts"
-    starts: dict[str, list[str]] = json.loads(path.read_text()) if path.exists() else {}
-    return starts
-
-
-def _write_starts(home: Path, partition: int, starts: dict[str, list[str]]) -> None:
-    path = home / f"{partition:04d}.attempts"
+    positions.starts[(home, partition)] = starts
     if not starts:
         path.unlink(missing_ok=True)
         return
@@ -301,9 +327,7 @@ class ConsumerGroup:
         strand a consumer asks first is chosen, so a competing channel is read oldest first across the
         whole server and not only within one strand.
         """
-        stamps = [self._topic.log(partition).timestamp_at(self.position(partition))
-                  for partition in self._topic.owned_partitions]
-        return min((stamp for stamp in stamps if stamp is not None), default=None)
+        return oldest_waiting_ns(self._topic, self._home, self._positions)
 
     @property
     def owned(self) -> list[int]:
@@ -538,10 +562,10 @@ class ConsumerGroup:
         return len(tokens)
 
     def _read_starts(self, partition: int) -> dict[str, list[str]]:
-        return _read_starts(self._home, partition)
+        return _read_starts(self._home, partition, self._positions)
 
     def _write_starts(self, partition: int, starts: dict[str, list[str]]) -> None:
-        _write_starts(self._home, partition, starts)
+        _write_starts(self._home, partition, starts, self._positions)
 
     def release(self) -> None:
         """Give up every partition — a clean shutdown. A crash does the same thing, via the kernel."""

@@ -50,10 +50,12 @@ the socket file, and has no port to collide with anything else. The protocol has
 our pipeline stages and the console need; Kafka's has dozens, because it serves a far wider range of clients.
 
     PRODUCE  channel, key, headers, producer, sequence + body  ->  partition, offset (a resend: the same)
-    NEXT     channel, group, wait               ->  one record and its partition, WHEN there is one
+    NEXT     channel, group, wait, count_start  ->  one record and its partition, WHEN there is one,
+                                                    and its count of starts when count_start is set
     COMMIT   channel, group, partition, next_offset   (refused past what was handed, or backward)
     COMPLETE channel, group, partition, next_offset, outputs + bodies  ->  their placements (all or none)
-    ATTEMPT  channel, group, partition, offset, token ->  how many distinct starts it has had
+    ATTEMPT  channel, group, partition, offset, token ->  how many distinct starts it has had (for a
+                                                    client whose NEXT did not count the start)
     HELLO    role, name, pid, host              ->  this connection's number
     CLOSE    channel, group, key                    a consumer has finished with a key
     MEMBERS  channel, group                     ->  how many READY members the group has

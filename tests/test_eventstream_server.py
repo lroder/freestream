@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import os
 import time
+from pathlib import Path
 
 import pytest
 
@@ -215,6 +216,89 @@ async def test_a_competing_channel_is_read_oldest_first_across_every_strand(tmp_
         await asyncio.gather(serving, return_exceptions=True)
 
     assert read == [f"page {page:02d}".encode() for page in range(16)]
+
+
+async def test_a_next_with_nothing_waiting_opens_no_file_however_wide_the_channel(tmp_path, monkeypatch):
+    """★ A NEXT COST MORE WITH EVERY PARTITION. To find the strand with the oldest record, the home strand
+    asked every strand on every NEXT, and each opened a segment file per partition to read one header, so
+    a NEXT on a 64-partition channel cost about 0.6 ms of CPU and one on a single partition 0.27 ms
+    (2026-12-08). Each strand now publishes its answer from stamps and positions it holds in memory."""
+    running = EventStreamServer(tmp_path / "log", strands=4)
+    running.define_topic("widest.work", partitions=64, delivery="competing")
+    ready = asyncio.Event()
+    serving = asyncio.create_task(running.serve(tmp_path / "es.sock", ready=ready))
+    await ready.wait()
+    reader = FreeStreamClient(tmp_path / "es.sock")
+    opened: list[object] = []
+    try:
+        await reader.produce("widest.work", value=b"the one record")
+        assert len(await _take_all(reader, "widest.work", "readers")) == 1
+        real_open, real_mkdir = Path.open, Path.mkdir
+
+        def counted_open(path, *args, **kwargs):
+            opened.append(path)
+            return real_open(path, *args, **kwargs)
+
+        def counted_mkdir(path, *args, **kwargs):
+            opened.append(path)
+            return real_mkdir(path, *args, **kwargs)
+        monkeypatch.setattr(Path, "open", counted_open)
+        monkeypatch.setattr(Path, "mkdir", counted_mkdir)
+        for _ in range(10):
+            assert await reader.next("widest.work", "readers", wait=False) is None
+    finally:
+        monkeypatch.undo()
+        await reader.close()
+        serving.cancel()
+        await asyncio.gather(serving, return_exceptions=True)
+
+    assert opened == []
+
+
+async def test_take_counts_each_start_as_the_server_hands_the_record_over(server):
+    """A consumer that takes a record learns how many times it has been started, this time included,
+    without a separate ATTEMPT; a record handed over again uncommitted has been started once more."""
+    client = FreeStreamClient(server)
+    try:
+        await client.produce("work", value=b"job")
+        partition, record, first = await client.take("work", "workers", wait=False)
+        _p, again, second = await client.take("work", "workers", wait=False)
+        await client.commit("work", "workers", partition, again.offset + 1)
+    finally:
+        await client.close()
+
+    assert (again.offset, first, second) == (record.offset, 1, 2)
+
+
+async def test_a_record_offered_to_a_waiting_take_arrives_with_its_start_counted(server):
+    """The record a waiting consumer is offered later, when it is produced, is counted on that path too."""
+    client, producer = FreeStreamClient(server), FreeStreamClient(server)
+    try:
+        waiting = asyncio.create_task(client.take("work", "workers"))
+        await asyncio.sleep(0.05)
+        await producer.produce("work", value=b"job")
+        _partition, record, started = await asyncio.wait_for(waiting, timeout=5)
+    finally:
+        await client.close()
+        await producer.close()
+
+    assert (record.value, started) == (b"job", 1)
+
+
+async def test_take_counts_the_start_itself_when_the_server_answers_without_a_count(server, monkeypatch):
+    """A server from before the count moved into the NEXT answers without one, and the client counts the
+    start with an ATTEMPT of its own."""
+    async def uncounted(self, member, owner, partition, record):
+        return self._delivery(partition, record)
+    monkeypatch.setattr(strand_module.Strand, "_counted_delivery", uncounted)
+    client = FreeStreamClient(server)
+    try:
+        await client.produce("work", value=b"job")
+        _partition, _record, started = await client.take("work", "workers", wait=False)
+    finally:
+        await client.close()
+
+    assert started == 1
 
 
 async def test_a_record_not_committed_is_the_next_one_again(server):

@@ -194,7 +194,31 @@ class FreeStreamClient:
         answers None when there is nothing. A topic that is defined but has no producer is ordinary: the
         NEXT is simply held until one arrives.
         """
-        answer = await self._call({"op": "next", "channel": channel, "group": group, "wait": wait})
+        taken = await self._next(channel, group, wait=wait, count_start=False)
+        return None if taken is None else (taken[0], taken[1])
+
+    async def take(self, channel: str, group: str, *, wait: bool = True) -> tuple[int, Record, int] | None:
+        """This consumer's next record with its start counted, as (partition, record, starts so far).
+
+        The count of starts includes this one.
+        The server counts the start as it hands the record over, in the same round trip. A server from
+        before 2026-12-08, or one whose count did not land because the partition changed hands, answers
+        without a count. This client then counts the start with an ATTEMPT of its own.
+        """
+        taken = await self._next(channel, group, wait=wait, count_start=True)
+        if taken is None:
+            return None
+        partition, record, attempts = taken
+        if attempts is None:
+            attempts = await self.attempt(channel, group, partition, record.offset)
+        return partition, record, attempts
+
+    async def _next(self, channel: str, group: str, *, wait: bool,
+                    count_start: bool) -> tuple[int, Record, int | None] | None:
+        request: dict[str, Any] = {"op": "next", "channel": channel, "group": group, "wait": wait}
+        if count_start:
+            request["count_start"] = True
+        answer = await self._call(request)
         if answer.header.get("empty"):
             return None
         record, _end = Record.unframed(answer.body)
@@ -204,7 +228,8 @@ class FreeStreamClient:
         if own:
             record = replace(record, headers={name: value for name, value in record.headers.items()
                                               if name not in own})
-        return answer.header["partition"], record
+        attempts: int | None = answer.header.get("attempt")
+        return answer.header["partition"], record, attempts
 
     async def subscribe(self, channel: str, group: str) -> AsyncIterator[tuple[int, Record]]:
         """Every record this consumer is given, for as long as it keeps asking. Idle costs nothing.
