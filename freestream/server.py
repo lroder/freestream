@@ -33,9 +33,9 @@ import zlib
 from pathlib import Path
 from typing import Any
 
-from .consumer_group import GroupPositions, MemberState, write_commit
+from .consumer_group import MemberState, PartitionState
 from .interface.channel import Delivery
-from .journal import JournalEntry, pending_entries, write_entry
+from .journal import JournalEntry
 from .protocol import ANSWER_HEADER_ALLOWANCE, MAX_FRAME_BYTES
 from .record import STREAM_HEADER_PREFIX, Record
 from .registry import (
@@ -48,6 +48,15 @@ from .registry import (
     is_valid_name,
 )
 from .sealing import Seal
+from .state_log import (
+    RecoveredState,
+    StateLog,
+    group_home,
+    next_run,
+    recover,
+    retire,
+    state_log_directory,
+)
 from .strand import Connection, Member, Strand
 from .topic import Topic, partition_for
 
@@ -96,8 +105,9 @@ class EventStreamServer:
         #: (channel, group) -> members, kept on the main loop for the starvation warning.
         self._member_counts: dict[tuple[str, str], int] = {}
         self._said_too_many: set[tuple[str, str]] = set()
-        self._replay_the_journal()
-        self.strands = [Strand(number, self) for number in range(strands or DEFAULT_STRANDS)]
+        count = strands or DEFAULT_STRANDS
+        state_logs, seeds = self._start_the_state_logs(count)
+        self.strands = [Strand(number, self, state_logs[number], seeds[number]) for number in range(count)]
         for strand in self.strands:
             strand.start()
 
@@ -149,7 +159,7 @@ class EventStreamServer:
 
         The outputs are appended in order, and then every strand that took one flushes; only then does the
         entry record them as landed, since a replay skips a landed output and must never skip one a power cut
-        erased. When an append fails, the outputs before it are flushed and recorded in the entry's file,
+        erased. When an append fails, the outputs before it are flushed and recorded in the state log,
         so finishing the entry later skips them by number. An output the entry already records is not sent
         again.
         """
@@ -166,7 +176,7 @@ class EventStreamServer:
                 appended.append((sequence, partition, offset, owner))
         except Exception:
             await self._record_landed(strand, entry, appended)
-            write_entry(self._root, entry, self.seal)
+            strand.state_log.write_landed(entry)
             raise
         await self._record_landed(strand, entry, appended)
         return [list(entry.landed[sequence]) for sequence in range(len(entry.outputs))]
@@ -187,19 +197,48 @@ class EventStreamServer:
             owner = self.strand_for(output.channel, partition)
             strand.tell(owner, owner.forget_producer, output.channel, partition, entry.producer)
 
-    def _replay_the_journal(self) -> None:
-        """Finish every COMPLETE a killed server journaled and did not get to the end of.
+    @staticmethod
+    def _strand_number_for(channel: str, partition: int, count: int) -> int:
+        """The number of the strand `strand_for` will name, worked out before the strands exist."""
+        return (zlib.crc32(channel.encode()) + partition) % count
 
-        Run before any strand starts, on topics opened whole, so nothing else is writing. Each output goes
-        to the partition the live path would have chosen, under the entry's producer id, so an output the
-        first application wrote is recognized in its partition's log and not written again.
+    def _start_the_state_logs(
+            self, count: int) -> tuple[list[StateLog], list[list[tuple[Path, int, PartitionState]]]]:
+        """Replay the last run's state, finish what it left undone, and begin each strand's new state log.
+
+        Run before any strand starts, on topics opened whole, so nothing else is writing (`state_log.py`).
+        Each strand's new log begins with the state of the group partitions it now owns. The old logs, and
+        any files from before the state log, are deleted only once everything is on the disk.
+        """
+        recovered = recover(self._root, self.seal)
+        self._finish_what_was_journaled(recovered)
+        run = next_run(self._root)
+        state_logs = [StateLog(state_log_directory(self._root, run, number), self.seal)
+                      for number in range(count)]
+        seeds: list[list[tuple[Path, int, PartitionState]]] = [[] for _ in range(count)]
+        for (channel, group, partition), state in recovered.partitions.items():
+            try:
+                self.registry.get(channel)
+            except TopicError:
+                continue                    # a topic removed while its state was still in a log
+            number = self._strand_number_for(channel, partition, count)
+            home = group_home(self._root, channel, group)
+            state_logs[number].write_partition(home, partition, state)
+            seeds[number].append((home, partition, state))
+        os.sync()        # the outputs and the new logs reach the disk before what promised them goes
+        retire(recovered.retired, self._root)
+        return state_logs, seeds
+
+    def _finish_what_was_journaled(self, recovered: RecoveredState) -> None:
+        """Land the outputs of every COMPLETE a killed server appended and did not get to the end of.
+
+        Each output goes to the partition the live path would have chosen, under the entry's producer id, so
+        an output the first application wrote is recognized in its partition's log and not written again.
         """
         opened: dict[str, Topic] = {}
-        for path, entry in pending_entries(self._root, self.seal):
+        for entry in recovered.pending.values():
             log.warning("finishing a COMPLETE on %s/%s partition %d that a previous server journaled",
                         entry.channel, entry.group, entry.plan.partition)
-            write_commit(self._root / entry.channel / "groups" / entry.group, entry.plan,
-                         GroupPositions())
             for sequence, output in enumerate(entry.outputs):
                 if sequence in entry.landed:
                     continue
@@ -209,8 +248,7 @@ class EventStreamServer:
                         partitions=self.registry.get(output.channel).partitions, seal=self.seal,
                         recall_every_journal_output=True)
                 opened[output.channel].produce_once(output.record, entry.producer, sequence)
-            os.sync()     # the outputs and the commit reach the disk before the entry that promised them goes
-            path.unlink()
+        recovered.pending.clear()
 
     # ------------------------------------------------------------------ members, for the warning
 

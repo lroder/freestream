@@ -257,10 +257,9 @@ async def test_a_completes_outputs_are_on_the_disk_when_it_is_answered(served, g
 
 
 async def test_an_output_that_failed_leaves_the_ones_before_it_flushed_and_recorded(served, monkeypatch):
-    """When the second output's append fails, the first is flushed and written into the entry as landed, and
-    the strand finishing the entry sends only the second."""
+    """When the second output's append fails, the first is flushed and recorded as landed in the state log,
+    and the strand finishing the entry sends only the second."""
     from freestream import strand as strand_module
-    from freestream.journal import pending_entries
     running, socket_path = served
     monkeypatch.setattr(strand_module, "FINISH_FIRST_WAIT_SECONDS", 0.5)
     real_append, failures = strand_module.Strand.append, []
@@ -277,8 +276,9 @@ async def test_an_output_that_failed_leaves_the_ones_before_it_flushed_and_recor
         partition, record = await worker.next("work", "workers", wait=True)
         await worker.complete("work", "workers", partition, record.offset + 1,
                               [Output("done", b"first"), Output("done", b"second")])
-        recorded = [sorted(entry.landed) for _path, entry in pending_entries(running.root, running.seal)]
-        await _until(lambda: not list((running.root / ".journal").glob("*.complete")))
+        recorded = [sorted(entry.landed) for strand in running.strands
+                    for entry in strand._unfinished.values()]
+        await _until(lambda: not any(strand._unfinished for strand in running.strands))
         outputs = []
         for _ in range(3):
             taken = await producer.next("done", "readers", wait=False)

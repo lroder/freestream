@@ -17,12 +17,11 @@ from pathlib import Path
 
 import pytest
 
-from freestream import consumer_group as consumer_group_module
 from freestream import server as server_module
 from freestream import strand as strand_module
 from freestream.client import EventStreamUnavailableError, FreeStreamClient, Output
 from freestream.consumer_group import CommitPlan, ConsumerGroup
-from freestream.journal import JournalEntry, JournalOutput, pending_entries, write_entry
+from freestream.journal import _JOURNAL_BINDING, JournalEntry, JournalOutput
 from freestream.protocol import (
     MAX_FRAME_BYTES,
     PREFIX_BYTES,
@@ -34,6 +33,7 @@ from freestream.record import Record
 from freestream.registry import PartitionNotHeldError, RequestRefusedError, UnknownTopicError
 from freestream.sealing import Seal
 from freestream.server import EventStreamServer
+from freestream.state_log import StateLog, next_run, recover, state_log_directory
 from freestream.topic import Topic
 from tests.eventually import eventually
 
@@ -1006,9 +1006,9 @@ async def test_a_complete_with_one_refused_output_writes_none_of_them(server):
 
 
 def test_a_journal_entry_a_killed_server_left_is_finished_exactly_once(tmp_path):
-    """★ KILLED PARTWAY THROUGH APPLYING. The first output was written and the second was not, and the
-    commit was not. The server that starts next finishes the entry: the first output is recognized in
-    the log and not written again, the second is written, and the group moves past the input."""
+    """★ KILLED PARTWAY THROUGH APPLYING. The COMPLETE was appended to the state log and its first output
+    written, and the second was not. The server that starts next finishes the entry: the first output is
+    recognized in the log and not written again, the second is written, and the group moves past the input."""
     key = os.urandom(32)
     running = _defined(EventStreamServer(tmp_path / "log", key=key))
     running.close()
@@ -1017,18 +1017,42 @@ def test_a_journal_entry_a_killed_server_left_is_finished_exactly_once(tmp_path)
     plan = CommitPlan(partition=0, position=1, acked=frozenset())
     entry = JournalEntry.new("to.read", "readers", plan, (
         JournalOutput("work", Record(value=b"first")), JournalOutput("work", Record(value=b"second"))))
-    write_entry(tmp_path / "log", entry, seal)
+    _left_in_a_state_log(tmp_path / "log", entry, seal)
     Topic(tmp_path / "log" / "work", partitions=1, seal=seal).produce_once(entry.outputs[0].record,
                                                                             entry.producer, 0)
-    consumer_group_module.forget_positions(tmp_path / "log" / "to.read" / "groups" / "readers")
 
     restarted = EventStreamServer(tmp_path / "log", key=key)
     restarted.close()
     work = Topic(tmp_path / "log" / "work", partitions=1, seal=seal)
     assert [record.value for record in work.log(0).read_from(0)] == [b"first", b"second"]
-    home = tmp_path / "log" / "to.read" / "groups" / "readers"
-    assert (home / "0000.offset").read_text() == "1"
-    assert pending_entries(tmp_path / "log", None) == []
+    recovered = recover(tmp_path / "log", seal)
+    assert recovered.partitions[("to.read", "readers", 0)].position == 1
+    assert recovered.pending == {}
+
+
+def _left_in_a_state_log(root, entry, seal):
+    """A COMPLETE a killed server appended to its state log and did not finish."""
+    StateLog(state_log_directory(root, next_run(root), 0), seal).write_complete(entry)
+
+
+def test_a_journal_entry_from_before_the_state_log_is_finished_on_the_first_start(tmp_path):
+    """A server upgraded while a COMPLETE waited in the old journal directory lands its outputs, commits its
+    input, and removes the journal."""
+    key = os.urandom(32)
+    _defined(EventStreamServer(tmp_path / "log", key=key)).close()
+    seal = Seal(key)
+    entry = JournalEntry.new("to.read", "readers", CommitPlan(partition=0, position=1, acked=frozenset()),
+                             (JournalOutput("work", Record(value=b"only")),))
+    journal = tmp_path / "log" / ".journal"
+    journal.mkdir()
+    (journal / f"{entry.entry_id}.complete").write_bytes(seal.seal(entry.encoded(), _JOURNAL_BINDING))
+
+    EventStreamServer(tmp_path / "log", key=key).close()
+
+    work = Topic(tmp_path / "log" / "work", partitions=1, seal=seal)
+    assert [record.value for record in work.log(0).read_from(0)] == [b"only"]
+    assert recover(tmp_path / "log", seal).partitions[("to.read", "readers", 0)].position == 1
+    assert not journal.exists()
 
 
 def test_an_entry_the_server_was_killed_while_staging_never_happened(tmp_path):
@@ -1036,7 +1060,7 @@ def test_an_entry_the_server_was_killed_while_staging_never_happened(tmp_path):
     (root / ".journal").mkdir(parents=True)
     (root / ".journal" / "half.writing").write_bytes(b"torn")
     _defined(EventStreamServer(root))
-    assert list((root / ".journal").iterdir()) == []
+    assert not (root / ".journal").exists()
 
 
 def test_a_journal_entry_reads_back_as_it_was_written():
@@ -1243,7 +1267,7 @@ def test_a_journal_entry_replayed_long_after_its_first_output_landed_writes_it_o
     plan = CommitPlan(partition=0, position=0, acked=frozenset())
     entry = JournalEntry.new("to.read", "readers", plan, (
         JournalOutput("work", Record(value=b"first")), JournalOutput("work", Record(value=b"second"))))
-    write_entry(tmp_path / "log", entry, seal)
+    _left_in_a_state_log(tmp_path / "log", entry, seal)
     landed_two_hours_ago = Record(value=b"first", timestamp_ns=time.time_ns() - 2 * 3600 * 1_000_000_000)
     Topic(tmp_path / "log" / "work", partitions=1, seal=seal).produce_once(landed_two_hours_ago,
                                                                             entry.producer, 0)
@@ -1254,15 +1278,17 @@ def test_a_journal_entry_replayed_long_after_its_first_output_landed_writes_it_o
 
 def test_the_replay_skips_an_output_its_entry_records_as_landed_even_after_retention_trimmed_it(tmp_path):
     """★ BRIEF R5. Retention does not know about journal entries, so a landed output can be consumed and its
-    segment deleted while its entry waits on another output. The entry records each output as it lands, so
-    the replay skips it by number rather than looking for it in a log that no longer has it."""
+    segment deleted while its entry waits on another output. The state log records each output as it lands,
+    so the replay skips it by number rather than looking for it in a log that no longer has it."""
     key = os.urandom(32)
     _defined(EventStreamServer(tmp_path / "log", key=key)).close()
     seal = Seal(key)
     entry = JournalEntry.new("to.read", "readers", CommitPlan(partition=0, position=0, acked=frozenset()), (
         JournalOutput("work", Record(value=b"first")), JournalOutput("work", Record(value=b"second"))))
+    state_log = StateLog(state_log_directory(tmp_path / "log", next_run(tmp_path / "log"), 0), seal)
+    state_log.write_complete(entry)
     entry.landed[0] = (0, 0)             # landed, consumed, and its segment since deleted
-    write_entry(tmp_path / "log", entry, seal)
+    state_log.write_landed(entry)
     EventStreamServer(tmp_path / "log", key=key).close()
     work = Topic(tmp_path / "log" / "work", partitions=1, seal=seal)
     assert [record.value for record in work.log(0).read_from(0)] == [b"second"]

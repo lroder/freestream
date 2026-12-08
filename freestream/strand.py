@@ -42,7 +42,7 @@ import shutil
 import sys
 import threading
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterable
 from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
@@ -52,11 +52,12 @@ from .consumer_group import (
     ConsumerGroup,
     GroupPositions,
     MemberState,
+    PartitionState,
     committed_by_every_group,
     oldest_waiting_ns,
 )
 from .durability import Durability
-from .journal import JournalEntry, JournalOutput, write_entry
+from .journal import JournalEntry, JournalOutput
 from .protocol import PREFIX_BYTES, Frame, ProtocolError, read_prefix
 from .record import Record
 from .registry import PartitionNotHeldError, RequestRefusedError, TopicError, is_valid_name
@@ -64,6 +65,7 @@ from .topic import Topic, partition_for
 
 if TYPE_CHECKING:
     from .server import EventStreamServer
+    from .state_log import StateLog
 
 log = logging.getLogger(__name__)
 
@@ -138,7 +140,8 @@ class Connection:
 class Strand:
     """One thread and its event loop: a share of every topic's partitions, and the connections homed here."""
 
-    def __init__(self, number: int, server: EventStreamServer) -> None:
+    def __init__(self, number: int, server: EventStreamServer, state_log: StateLog,
+                 seeds: Iterable[tuple[Path, int, PartitionState]] = ()) -> None:
         self.number = number
         self._server = server
         self.loop = asyncio.new_event_loop()
@@ -154,8 +157,18 @@ class Strand:
         self._memberships: dict[Member, ConsumerGroup] = {}
         #: Sub-members waiting for a record from this strand, on behalf of a held NEXT at their home.
         self._waiting: set[Member] = set()
-        #: Each group's place in each of this strand's partitions.
-        self._positions = GroupPositions()
+        #: Where this strand appends every change to its groups' state, so it survives a restart
+        #: (`state_log.py`). It compacts the log once the log rolls a segment.
+        self.state_log = state_log
+        state_log.when_full = self._compact_soon
+        #: Each group's place in each of this strand's partitions, as the server found it on starting and as
+        #: every commit since has left it.
+        self._positions = GroupPositions(state_log)
+        for home, partition, state in seeds:
+            self._positions.seed(home, partition, state)
+        #: The COMPLETEs whose outputs have not all landed yet, by entry id, for the next compaction.
+        self._unfinished: dict[str, JournalEntry] = {}
+        self._compacting = False
         #: (channel, group) -> when the oldest record the group has not read in this strand's partitions was
         #: written, or None when it has read them all; only for a group some NEXT has asked about here.
         #: Written only on this strand's loop and read by every strand's `_next` without a message: a
@@ -397,7 +410,7 @@ class Strand:
         """Commit a handled record and see every one of its handler's outputs land, exactly once.
 
         The member must still hold the partition before anything is written. The whole step is then
-        journaled, and the journal entry is applied (see `journal.py`). The commit is applied first,
+        appended to the state log, and the entry is applied (see `journal.py`). The commit is applied first,
         here, before any output: its partition is this strand's, so nothing can come between the plan
         and the write, and a consumer that leaves while the outputs are carried to their own strands
         cannot have its record handed to another member first. An output lands on the strand that owns
@@ -407,27 +420,53 @@ class Strand:
         membership = self._held_membership(member, partition)
         plan = membership.plan_commit(partition, next_offset)
         entry = JournalEntry.new(channel, group, plan, outputs)
-        path = write_entry(self._server.root, entry, self._server.seal)
+        self.state_log.write_complete(entry)
+        self._unfinished[entry.entry_id] = entry
         await self.durability.barrier()                   # the entry is on the disk before anything it does
-        membership.apply(plan)
+        membership.apply(plan, logged=True)
         self._group_committed(channel, group)
         self._retain(channel, partition)
         try:
             placements = await self._server.append_outputs(self, entry)
         except Exception:
-            # ★ THE STEP HAPPENED WHEN THE JOURNAL ENTRY WAS WRITTEN, so an output that fails to land now
+            # ★ THE STEP HAPPENED WHEN THE ENTRY WAS APPENDED, so an output that fails to land now
             # is finished, not abandoned. The consumer is told the COMPLETE succeeded — its record is
             # committed and must not come back — and the strand applies the entry again until its outputs
             # land, which is what a restart's replay would do, without waiting for a restart. An output
             # the failed attempt did write is recognized in its partition and not written twice.
             log.exception("%s/%s: a COMPLETE's outputs did not all land; finishing its journal entry",
                           channel, group)
-            self._keep_finishing(self._finish_entry(entry, path))
+            self._keep_finishing(self._finish_entry(entry))
             return []
-        # The consumer has its answer now: the entry on the disk already makes the step happen. The entry goes
-        # once the commit is on the disk too, and the COMPLETE does not wait for that second flush.
-        self._keep_finishing(self._remove_entry(entry, path))
+        # The outputs are on the disk (`append_outputs` waits for them), and the commit came with the entry,
+        # so the entry is done. Nobody waits for that record: a replay that finds the entry undone lands its
+        # outputs again, and each one is recognized in its partition and not written twice.
+        self._entry_done(entry)
         return placements
+
+    def _compact_soon(self) -> None:
+        if not self._compacting:
+            self._compacting = True
+            self._keep_finishing(self._compact_state_log())
+
+    async def _compact_state_log(self) -> None:
+        """Snapshot this strand's group state and unfinished entries, then drop what the snapshot replaced.
+
+        The older segments go only once the snapshot is on the disk (`state_log.py`).
+        """
+        try:
+            start = self.state_log.next_offset
+            for home, partition, state in self._positions.every_state():
+                self.state_log.write_partition(home, partition, state)
+            for entry in list(self._unfinished.values()):
+                self.state_log.write_complete(entry)
+                if entry.landed:
+                    self.state_log.write_landed(entry)
+            await self.durability.barrier()
+            self.state_log.drop_before(start)
+        finally:
+            self.state_log.compacted()
+            self._compacting = False
 
     def _keep_finishing(self, work: Coroutine[Any, Any, None]) -> None:
         """Run a journal entry's remaining work as a task the strand holds until it ends."""
@@ -435,13 +474,13 @@ class Strand:
         self._finishing.add(task)
         task.add_done_callback(self._finishing.discard)
 
-    async def _remove_entry(self, entry: JournalEntry, path: Path) -> None:
-        """Remove a journal entry whose outputs have landed, once its commit is on the disk."""
-        await self.durability.barrier()
-        path.unlink(missing_ok=True)
+    def _entry_done(self, entry: JournalEntry) -> None:
+        """Record that every output of an entry has landed, and forget it."""
+        self.state_log.write_done(entry)
+        self._unfinished.pop(entry.entry_id, None)
         self._server.forget_journal_producer(self, entry)
 
-    async def _finish_entry(self, entry: JournalEntry, path: Path) -> None:
+    async def _finish_entry(self, entry: JournalEntry) -> None:
         """Apply a journal entry's outputs again until they land, then remove the entry."""
         wait = FINISH_FIRST_WAIT_SECONDS
         while True:
@@ -452,7 +491,7 @@ class Strand:
                 log.exception("a journal entry's outputs still did not land; trying again in %.0fs", wait)
                 wait = min(wait * 2, FINISH_LONGEST_WAIT_SECONDS)
                 continue
-            await self._remove_entry(entry, path)
+            self._entry_done(entry)
             log.info("a journal entry's outputs have landed")
             return
 
@@ -492,6 +531,7 @@ class Strand:
         The topic is no longer defined by now, so its width comes from the caller.
         """
         self._topics.pop(name, None)
+        self.state_log.forget_topic(name)
         for group in self._published_groups.pop(name, set()):
             self.oldest_unread.pop((name, group), None)
             self._group_homes.pop((name, group), None)
@@ -503,6 +543,7 @@ class Strand:
     def remove_group_files(self, channel: str, group: str, partitions: int) -> None:
         """Delete a retired group's files for this strand's partitions, and forget its positions here."""
         home = self._server.root / channel / "groups" / group
+        self.state_log.forget_group(channel, group)
         self._positions.forget(home)
         self.oldest_unread.pop((channel, group), None)
         self._group_homes.pop((channel, group), None)
@@ -605,7 +646,7 @@ class Strand:
             return
         self._retained_at[(channel, partition)] = now
         dropped = self._topic(channel).log(partition).drop_segments_before(
-            committed_by_every_group(self._server.root / channel, partition))
+            committed_by_every_group(self._server.root / channel, partition, self._positions))
         if dropped:
             log.info("%s/%04d: %d segment(s) every group had passed, deleted", channel, partition,
                      dropped)

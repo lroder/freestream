@@ -11,9 +11,10 @@ import textwrap
 import pytest
 
 from freestream import consumer_group as consumer_group_module
-from freestream.consumer_group import ConsumerGroup, MemberState, forget_positions
+from freestream.consumer_group import ConsumerGroup, GroupPositions, MemberState, forget_positions
 from freestream.record import Record
 from freestream.registry import RequestRefusedError
+from freestream.state_log import StateLog, recover, state_log_directory
 from freestream.topic import Topic
 
 GROUP = "aggregators"
@@ -395,11 +396,12 @@ def test_a_draining_assembler_finishes_its_open_documents_and_takes_no_new_one(t
 
 
 def test_the_acked_ahead_set_survives_the_server_restarting(tmp_path):
-    """The set is on disk beside the offset, so a server that restarts mid-drain still skips what was
-    committed — the positions table in memory is only a cache of the files."""
+    """The set is in the state log beside the position, so a server that restarts mid-drain still skips what
+    was committed; the positions table in memory is what the state log is replayed into."""
     topic = _one_partition(tmp_path)
     _keyed(topic, b"a", [1])
-    member = _consumer(topic, tmp_path)
+    positions = GroupPositions(StateLog(state_log_directory(tmp_path, 1, 0), None))
+    member = ConsumerGroup(topic, GROUP, tmp_path, positions=positions)
     [(partition, first)] = member.poll()
     member.commit(partition, first.offset + 1)
     member.state = MemberState.DRAIN
@@ -409,24 +411,35 @@ def test_the_acked_ahead_set_survives_the_server_restarting(tmp_path):
     member.commit(partition, a_page_2.offset + 1)
     member.close_key(b"a")
     member.poll()
+    member.release()
 
-    consumer_group_module.forget_positions(tmp_path / "groups" / GROUP)   # a restart
-    arriving = _consumer(topic, tmp_path)
+    arriving = ConsumerGroup(topic, GROUP, tmp_path, positions=_restarted(tmp_path))
     assert [record.value for _p, record in arriving.poll()] == [b"b page 1"]
 
 
+def _restarted(tmp_path):
+    """The positions a server starting over `tmp_path` replays from its state logs."""
+    positions = GroupPositions()
+    for (_channel, group, partition), state in recover(tmp_path, None).partitions.items():
+        positions.seed(tmp_path / "groups" / group, partition, state)
+    return positions
+
+
 def test_an_acked_offset_below_the_position_is_the_trace_of_a_crash_and_is_dropped(tmp_path):
-    """The position is written before the set, so a crash between the two leaves offsets the position
-    already covers. They are ignored on reading, never delivered, and never counted as lag."""
-    topic = _one_partition(tmp_path)
+    """Before the state log, a server wrote the position before the set, so a crash between the two left
+    offsets the position already covers. The first start after the upgrade drops them as it reads them."""
+    topic = Topic(tmp_path / "work", partitions=1, seal=None)
     _keyed(topic, b"a", [1, 2, 3])
-    home = tmp_path / "groups" / GROUP
+    home = tmp_path / "work" / "groups" / GROUP
     home.mkdir(parents=True)
     (home / "0000.offset").write_text("2")
     (home / "0000.acked").write_text("[0, 1]")
-    member = _consumer(topic, tmp_path)
-    assert member.acked(0) == set()
-    assert [record.value for _p, record in member.poll()] == [b"a page 3"]
+
+    recovered = recover(tmp_path, None)
+
+    state = recovered.partitions[("work", GROUP, 0)]
+    assert (state.position, state.acked) == (2, set())
+    assert sorted(path.name for path in recovered.retired) == ["0000.acked", "0000.offset"]
 
 
 def test_a_draining_assembler_with_nothing_open_lets_go_at_once(tmp_path):
@@ -535,6 +548,7 @@ def test_a_commit_forgets_the_starts_of_what_it_passed(tmp_path):
     _fill(topic, pages=1, key=b"doc-1")
     consumer, partition, offset = _handling(tmp_path, topic)
     consumer.attempt(partition, offset, "start-1")
-    assert list((tmp_path / "groups").rglob("*.attempts"))
+    home = tmp_path / "groups" / GROUP
+    assert consumer_group_module.SHARED.state_of(home, partition).starts == {str(offset): ["start-1"]}
     consumer.commit(partition, offset + 1)
-    assert not list((tmp_path / "groups").rglob("*.attempts"))
+    assert consumer_group_module.SHARED.state_of(home, partition).starts == {}
